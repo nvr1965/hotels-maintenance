@@ -8,6 +8,9 @@
  *                        key — id (term_key для assets); без key — новая запись
  * POST ?action=delete    {dict, key, force?}
  * POST ?action=translate {text, from?}  → {translations: {язык: текст}} на все языки отеля
+ * POST ?action=move      {dict: 'checklist', key, dir: -1|1} — порядок пунктов чек-листа (общий для всех номеров)
+ *
+ * Чек-лист: only_extra — «дополнительный объект», проверяется только в номерах, которым он назначен (Объекты → номер).
  */
 require_once __DIR__ . '/../core/admin.php';
 $me = admin_require();
@@ -19,10 +22,17 @@ if ($action !== 'list') api_require_post();
 
 $DICTS = [
     'routine'   => ['table' => 'routine_tasks', 'key' => 'id', 'prefix' => 'name_', 'extra' => ['requires_ocr', 'ocr_type']],
-    'checklist' => ['table' => 'room_checklist_dict', 'key' => 'id', 'prefix' => 'name_', 'extra' => []],
+    'checklist' => ['table' => 'room_checklist_dict', 'key' => 'id', 'prefix' => 'name_', 'extra' => ['only_extra']],
     'assets'    => ['table' => 'asset_dictionary', 'key' => 'term_key', 'prefix' => 'term_', 'extra' => []],
 ];
 const OCR_TYPES = ['water_m3', 'water_arad', 'gas_percent'];
+
+/** Привести незакрытые плановые задачи к справочнику (ошибка не мешает сохранению). */
+function sync_room_checks_quiet(int $hid): void
+{
+    require_once __DIR__ . '/../core/room_checks.php';
+    try { room_checks_sync($hid); } catch (Throwable $e) { error_log('hotels: room_checks sync: ' . $e->getMessage()); }
+}
 
 /** Сколько записей в работе ссылается на элемент справочника. */
 function dict_usage(string $dict, $key): int
@@ -41,6 +51,26 @@ if ($action === 'translate') {
     if ($text === '') admin_fail('empty');
     $from = app_normalize_lang($in['from'] ?? $me['lang']);
     admin_ok(['translations' => i18n_complete([$from => $text], $langs, $from)]);
+}
+
+// Порядок пунктов чек-листа номера: поменять местами с соседним
+if ($action === 'move') {
+    $in = admin_input();
+    if (($in['dict'] ?? '') !== 'checklist') admin_fail('bad_dict');
+    $key = (int)($in['key'] ?? 0);
+    $dir = (int)($in['dir'] ?? 0) < 0 ? -1 : 1;
+    $ids = array_map('intval', array_column(admin_fetch_all("SELECT id FROM room_checklist_dict WHERE hotel_id = ? ORDER BY sort_order, id", [$hid]), 'id'));
+    $pos = array_search($key, $ids, true);
+    if ($pos === false) admin_fail('not_found');
+    $to = $pos + $dir;
+    if ($to >= 0 && $to < count($ids)) {
+        [$ids[$pos], $ids[$to]] = [$ids[$to], $ids[$pos]];
+        db_tx(function () use ($ids, $hid) {
+            foreach ($ids as $i => $id) admin_exec("UPDATE room_checklist_dict SET sort_order = ? WHERE id = ? AND hotel_id = ?", [($i + 1) * 10, $id, $hid]);
+        });
+        admin_audit($me, 'move', 'room_checklist_dict', $key, null, ['dir' => $dir, 'order' => $ids]);
+    }
+    admin_ok(['order' => $ids]);
 }
 
 $in = $action === 'list' ? [] : admin_input();
@@ -69,6 +99,11 @@ if ($action === 'list') {
         if ($dictName === 'routine') {
             $item['requires_ocr'] = (int)$r['requires_ocr'];
             $item['ocr_type'] = $r['ocr_type'];
+        }
+        if ($dictName === 'checklist') {
+            $item['only_extra'] = $r['only_extra'] ? 1 : 0;
+            // Дополнительный объект: в скольких номерах он есть
+            $item['rooms'] = admin_count("SELECT COUNT(*) FROM room_extra_checks WHERE check_id = ?", [$r['id']]);
         }
         $item['usage'] = dict_usage($dictName, $r[$keyCol]);
         $items[] = $item;
@@ -102,6 +137,9 @@ if ($action === 'save') {
         if (preg_match('/^[0-9]+$/', $termKey)) admin_fail('key_digits');
         $data['term_key'] = $termKey;
     }
+    if ($dictName === 'checklist') {
+        $data['only_extra'] = !empty($vals['only_extra'] ?? $before['only_extra'] ?? false);
+    }
     if ($dictName === 'routine') {
         $data['requires_ocr'] = !empty($vals['requires_ocr'] ?? $before['requires_ocr'] ?? false);
         $ocrType = trim((string)($vals['ocr_type'] ?? $before['ocr_type'] ?? ''));
@@ -121,6 +159,8 @@ if ($action === 'save') {
             array_values($data));
         if ($keyCol === 'id') $newKey = (int)$newKey;
         admin_audit($me, 'insert', $table, $newKey, null, dict_load($table, $keyCol, $newKey));
+        // Новый пункт чек-листа сразу появляется в невыполненных плановых задачах
+        if ($dictName === 'checklist') sync_room_checks_quiet($hid);
         admin_ok(['key' => $newKey]);
     }
 
@@ -136,6 +176,7 @@ if ($action === 'save') {
     });
     $newKey = $renamed ? $data['term_key'] : ($keyCol === 'id' ? (int)$key : $key);
     admin_audit($me, 'update', $table, $key, $before, dict_load($table, $keyCol, $newKey));
+    if ($dictName === 'checklist') sync_room_checks_quiet($hid);
     admin_ok(['key' => $newKey]);
 }
 
@@ -146,6 +187,10 @@ if ($action === 'delete') {
     $usage = dict_usage($dictName, $key);
     if ($usage > 0 && empty($in['force'])) admin_fail('in_use', ['usage' => $usage]);
     admin_exec("DELETE FROM " . admin_q($table) . " WHERE hotel_id = ? AND " . admin_q($keyCol) . "::text = ?", [$hid, (string)$key]);
+    if ($dictName === 'checklist') {
+        admin_exec("DELETE FROM room_extra_checks WHERE check_id = ?", [(int)$key]);
+        admin_exec("DELETE FROM room_hidden_checks WHERE check_id = ?", [(int)$key]);
+    }
     admin_audit($me, 'delete', $table, $key, $before, null);
     admin_ok();
 }

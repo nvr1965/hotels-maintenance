@@ -1,6 +1,7 @@
 <?php
 // Отчёт по плановым обходам номеров за даты: задачи, исполнители, чек-лист и покрытие номеров по зданиям
 require_once __DIR__ . '/../core/api.php';
+require_once __DIR__ . '/../core/room_checks.php';
 $me = app_require(['head', 'viewer']);
 $hid = $me['hotel_id'];
 $lang = api_lang($me);
@@ -41,9 +42,11 @@ foreach ($rows ? db_all("SELECT tw.task_id, w.display_name AS name FROM task_wor
 $progress = [];
 foreach ($rows ? db_all("SELECT task_id, COUNT(*) AS total,
                                 COUNT(*) FILTER (WHERE status <> 'pending') AS checked,
-                                COUNT(*) FILTER (WHERE status = 'defect') AS defects
+                                COUNT(*) FILTER (WHERE status = 'defect') AS defects,
+                                COUNT(*) FILTER (WHERE status = 'repaired') AS repaired
                          FROM task_room_checks WHERE task_id IN ($ids) GROUP BY task_id") : [] as $c) {
-    $progress[(int)$c['task_id']] = ['total' => (int)$c['total'], 'checked' => (int)$c['checked'], 'defects' => (int)$c['defects']];
+    $progress[(int)$c['task_id']] = ['total' => (int)$c['total'], 'checked' => (int)$c['checked'],
+                                     'defects' => (int)$c['defects'], 'repaired' => (int)$c['repaired']];
 }
 
 // Каждый пункт чек-листа с комментарием (комментарий — на языке читающего, перевод на лету)
@@ -62,10 +65,46 @@ if ($rows) {
     }
 }
 
+// Повторы выполненных задач (один номер закрыт несколько раз в задачах одного дня):
+// dup = 'keep' — эта запись остаётся, 'drop' — повтор, его можно удалить кнопкой в отчёте
+$dupRole = [];
+foreach (planned_done_duplicates($hid, $from, $to) as $g) {
+    $dupRole[$g['keep']] = 'keep';
+    foreach ($g['drop'] as $id) $dupRole[$id] = 'drop';
+}
+
+// Комментарии к фото исполнитель пишет на своём языке (comment_lang в элементе media) — переводим на язык отчёта
+$photoTexts = [];
+foreach ($rows as $i => $r) {
+    $mm = json_decode((string)($r['media'] ?? '[]'), true);
+    foreach (is_array($mm) ? $mm : [] as $j => $m) {
+        $c = is_array($m) && is_string($m['comment'] ?? null) ? trim($m['comment']) : '';
+        $src = is_array($m) && is_string($m['comment_lang'] ?? null) ? $m['comment_lang'] : '';
+        if ($c !== '' && $src !== '' && $src !== $lang) $photoTexts[$src]["$i:$j"] = $c;
+    }
+}
+$photoTr = [];
+foreach ($photoTexts as $src => $texts) {
+    foreach (translate_cached_many($texts, $src, $lang) as $k => $t) $photoTr[$k] = $t;
+}
+
 $tasks = [];
-foreach ($rows as $r) {
+foreach ($rows as $i => $r) {
     $tid = (int)$r['id'];
     $media = json_decode((string)($r['media'] ?? '[]'), true);
+    if (!is_array($media)) $media = [];
+    $photoCommented = 0;
+    foreach ($media as $j => $m) {
+        if (!is_array($m)) continue;
+        $c = is_string($m['comment'] ?? null) ? trim($m['comment']) : '';
+        if ($c === '') { $media[$j]['comment'] = null; continue; }
+        $photoCommented++;
+        $t = $photoTr["$i:$j"] ?? $c;
+        $media[$j]['comment'] = $t;
+        if ($t !== $c) $media[$j]['comment_orig'] = $c;
+    }
+    $hasItemComment = false;
+    foreach ($items[$tid] ?? [] as $ci) if (!empty($ci['comment'])) { $hasItemComment = true; break; }
     $tasks[] = [
         'id' => $tid,
         'status' => $r['status'],
@@ -79,9 +118,13 @@ foreach ($rows as $r) {
         'completed_at' => $r['status'] === 'done' ? $r['updated_at'] : null,
         'notes' => $r['notes'] ?: null,
         'notes_orig' => $r['notes_orig'] ?? null,
-        'media' => is_array($media) ? $media : [],
-        'checklist' => $progress[$tid] ?? ['total' => 0, 'checked' => 0, 'defects' => 0],
+        'media' => $media,
+        'photo_total' => count($media),
+        'photo_commented' => $photoCommented,
+        'has_comments' => trim((string)($r['notes'] ?? '')) !== '' || $photoCommented > 0 || $hasItemComment,
+        'checklist' => $progress[$tid] ?? ['total' => 0, 'checked' => 0, 'defects' => 0, 'repaired' => 0],
         'checklist_items' => $items[$tid] ?? [],
+        'dup' => $dupRole[$tid] ?? null,
     ];
 }
 

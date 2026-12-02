@@ -31,6 +31,12 @@ export default function AdminAssets({ lang }) {
     const terms = (data?.terms || []).filter(x => !x.is_facility);
     const facTerms = (data?.terms || []).filter(x => x.is_facility);
     const catalog = data?.catalog || [];
+    const extraItems = data?.extra_items || [];
+    const stdItems = data?.std_items || [];
+    const extraName = (id) => extraItems.find(x => x.id === id)?.name;
+    const stdName = (id) => stdItems.find(x => x.id === id)?.name;
+    const toggleHidden = (id) => setForm(f => ({ ...f, hidden: f.hidden.includes(id) ? f.hidden.filter(x => x !== id) : [...f.hidden, id] }));
+    const toggleExtra = (id) => setForm(f => ({ ...f, extras: f.extras.includes(id) ? f.extras.filter(x => x !== id) : [...f.extras, id] }));
     const buildings = [...new Set(items.map(i => i.building))];
 
     const call = async (action, body, okText) => {
@@ -55,8 +61,9 @@ export default function AdminAssets({ lang }) {
         setMsg(null);
         setForm(it
             ? { id: it.id, building: it.building, floor: it.floor, kind: it.is_room ? 'room' : it.is_facility ? 'facility' : 'object', asset_key: it.asset_key,
-                facility: it.is_facility ? { key: it.asset_key, icon: it.icon } : null, outside: !!it.is_facility && it.building === '' && it.floor === '' }
-            : { id: 0, building: bFilter || buildings[0] || '', floor: '', kind: 'object', asset_key: '' });
+                facility: it.is_facility ? { key: it.asset_key, icon: it.icon } : null, outside: !!it.is_facility && it.building === '' && it.floor === '',
+                extras: it.extras || [], hidden: it.hidden || [] }
+            : { id: 0, building: bFilter || buildings[0] || '', floor: '', kind: 'object', asset_key: '', extras: [], hidden: [] });
         window.scrollTo({ top: 0, behavior: 'smooth' });
     };
     const openGen = () => {
@@ -203,7 +210,40 @@ export default function AdminAssets({ lang }) {
                             <label className="ad-lab">{t.room_number}
                                 <input className="ad-fld big" inputMode="numeric" value={form.asset_key} onChange={e => setForm({ ...form, asset_key: e.target.value.replace(/\D/g, '') })} />
                             </label>
-                        ) : (
+                        ) : null}
+                        {form.kind === 'room' && stdItems.length > 0 && (
+                            <div className="ad-lab">{t.std_items}
+                                <div className="ad-chips">
+                                    {stdItems.map(x => {
+                                        const off = form.hidden.includes(x.id);
+                                        return (
+                                            <button key={x.id} type="button" aria-pressed={!off} className={'ad-chp sm' + (off ? ' ad-off' : ' on')}
+                                                onClick={() => toggleHidden(x.id)}>{!off && <Ic n="check" />}{x.name}</button>
+                                        );
+                                    })}
+                                </div>
+                                <div className="ad-hint">{t.std_hint}</div>
+                            </div>
+                        )}
+                        {form.kind === 'room' && data?.extra_items && (
+                            <div className="ad-lab">{t.extras}
+                                {extraItems.length === 0 ? <div className="ad-hint">{t.extras_none}</div> : (
+                                    <>
+                                        <div className="ad-chips">
+                                            {extraItems.map(x => {
+                                                const on = form.extras.includes(x.id);
+                                                return (
+                                                    <button key={x.id} type="button" aria-pressed={on} className={'ad-chp sm' + (on ? ' on' : '')}
+                                                        onClick={() => toggleExtra(x.id)}>{on && <Ic n="check" />}{x.name}</button>
+                                                );
+                                            })}
+                                        </div>
+                                        <div className="ad-hint">{t.extras_hint}</div>
+                                    </>
+                                )}
+                            </div>
+                        )}
+                        {form.kind === 'object' && (
                             <>
                                 <div className="ad-lab">{t.object_name}
                                     <div className="ad-chips">
@@ -275,6 +315,8 @@ export default function AdminAssets({ lang }) {
                                                     <button key={it.id} type="button" className={'ad-chp sm' + (it.is_room ? '' : ' obj') + (form?.id === it.id ? ' sel' : '')}
                                                         onClick={() => openForm(it)} title={`#${it.id} · ${it.asset_key}${it.usage ? ` · ${it.usage} ${t.tasks_count}` : ''}`}>
                                                         {iconOf(it)}{it.is_room ? it.asset_key : it.name}
+                                                        {it.is_room && it.hidden?.length > 0 && <small>− {it.hidden.map(stdName).filter(Boolean).join(', ')}</small>}
+                                                        {it.is_room && it.extras?.length > 0 && <small>+ {it.extras.map(extraName).filter(Boolean).join(', ')}</small>}
                                                         {it.usage > 0 && <small>· {it.usage} {t.tasks_count}</small>}
                                                     </button>
                                                 ))}

@@ -14,7 +14,18 @@ $taskType  = $input['task_type'] ?? 'urgent';
 $isDone    = !empty($input['is_done']);
 $notes     = trim((string)($input['notes'] ?? ''));
 $notesLang = $notes !== '' ? app_normalize_lang($me['lang'] ?? 'en') : null;
-$media     = is_array($input['media'] ?? null) ? $input['media'] : [];
+$media     = is_array($input['media'] ?? null) ? array_values($input['media']) : [];
+// Комментарий к фото (плановые): до 500 знаков, на языке автора (comment_lang); пустой убираем
+foreach ($media as $mi => $mItem) {
+    if (!is_array($mItem) || !array_key_exists('comment', $mItem)) continue;
+    $c = is_string($mItem['comment']) ? trim($mItem['comment']) : '';
+    if ($c === '') {
+        unset($media[$mi]['comment'], $media[$mi]['comment_lang']);
+    } else {
+        $media[$mi]['comment'] = mb_substr($c, 0, 500);
+        if (empty($mItem['comment_lang']) || !is_string($mItem['comment_lang'])) $media[$mi]['comment_lang'] = app_normalize_lang($me['lang'] ?? 'en');
+    }
+}
 $mediaJson = json_encode($media);
 $workerId  = $me['id']; // кто закрыл — из сессии, не из запроса
 
@@ -88,23 +99,59 @@ if ($taskType === 'routine' || $taskType === 'regiment') {
 //  СРОЧНЫЕ И ПЛАНОВЫЕ ЗАДАЧИ
 // ================================================================
 $statusStr = $isDone ? 'done' : 'in_progress';
-$type = db_value("SELECT lower(trim(task_type)) FROM maintenance_tasks WHERE id = ? AND hotel_id = ?", [$taskId, $hid]);
-if ($type === null) api_fail('not_found');
+$prevRow = db_one("SELECT lower(trim(task_type)) AS type, media FROM maintenance_tasks WHERE id = ? AND hotel_id = ?", [$taskId, $hid]);
+if ($prevRow === null) api_fail('not_found');
+$type = $prevRow['type'];
 
-db_tx(function () use ($input, $taskId, $hid, $statusStr, $notes, $notesLang, $mediaJson, $workerId) {
+// Чьё фото: что было в заявке до закрытия — автора (или уже помечено), новое — исполнителя.
+// По этим пометкам отчёт показывает фото после «Создал» и после «Выполнил».
+$prevBy = [];
+foreach ((array)json_decode((string)($prevRow['media'] ?? '[]'), true) as $pm) {
+    $pu = is_string($pm) ? $pm : (is_array($pm) ? ($pm['url'] ?? '') : '');
+    if (is_string($pu) && $pu !== '') $prevBy[$pu] = (is_array($pm) && isset($pm['by'])) ? $pm['by'] : null;
+}
+$marked = [];
+foreach ($media as $m) {
+    $u = is_string($m) ? $m : (is_array($m) ? ($m['url'] ?? '') : '');
+    if (!is_string($u) || $u === '') continue;
+    $item = is_array($m) ? $m : ['type' => 'photo', 'url' => $u];
+    if (array_key_exists($u, $prevBy)) {
+        if ($prevBy[$u] !== null) $item['by'] = $prevBy[$u]; // без пометки (старая заявка) — отчёт решит по времени
+    } else {
+        $item['by'] = 'worker';
+    }
+    $marked[] = $item;
+}
+$mediaJson = json_encode($marked, JSON_UNESCAPED_UNICODE);
+$itemLang = app_normalize_lang($me['lang'] ?? 'en');
+
+db_tx(function () use ($input, $taskId, $hid, $statusStr, $notes, $notesLang, $mediaJson, $workerId, $itemLang) {
     db_exec("UPDATE maintenance_tasks
              SET status = ?, notes = ?, notes_lang = ?, media = ?, worker_id = ?, updated_at = now()
              WHERE id = ? AND hotel_id = ?",
             [$statusStr, $notes, $notesLang, $mediaJson, $workerId, $taskId, $hid]);
 
     // Чек-лист номера
-    $allowed = ['pending', 'ok', 'defect', 'fixed'];
+    // Кто отметил: у пунктов, которые меняет закрывающий (или раньше никто не отмечал), — он;
+    // отметки других исполнителей (planned_marks.php) сохраняют своего автора
+    $allowed = ['pending', 'ok', 'defect', 'fixed', 'repaired'];
     foreach ((array)($input['checklist'] ?? []) as $item) {
         $checkId = (int)($item['id'] ?? 0);
         if ($checkId === 0) continue;
         $st = $item['status'] ?? (!empty($item['done']) ? 'ok' : 'pending'); // 'done' — старые клиенты
         if (!in_array($st, $allowed, true)) $st = 'pending';
-        db_exec("UPDATE task_room_checks SET status = ? WHERE task_id = ? AND check_id = ?", [$st, $taskId, $checkId]);
+        db_exec("UPDATE task_room_checks
+                 SET marked_by = CASE WHEN status <> ? OR marked_by IS NULL THEN ?::int ELSE marked_by END,
+                     marked_at = CASE WHEN status <> ? OR marked_at IS NULL THEN now() ELSE marked_at END,
+                     status = ?
+                 WHERE task_id = ? AND check_id = ?", [$st, $workerId, $st, $st, $taskId, $checkId]);
+        // Комментарий к пункту: на языке исполнителя, другим показывается в переводе. Тот же текст — перевод не сбрасываем.
+        if (array_key_exists('comment', $item) && (is_string($item['comment']) || $item['comment'] === null)) {
+            $cmt = $item['comment'] === null ? '' : mb_substr(trim($item['comment']), 0, 1000);
+            db_exec("UPDATE task_room_checks SET comment = ?, comment_lang = ?
+                     WHERE task_id = ? AND check_id = ? AND COALESCE(comment ->> COALESCE(comment_lang, ''), '') IS DISTINCT FROM ?",
+                [$cmt === '' ? [] : [$itemLang => $cmt], $cmt === '' ? null : $itemLang, $taskId, $checkId, $cmt]);
+        }
     }
 });
 api_client_op_done($opId, $me);

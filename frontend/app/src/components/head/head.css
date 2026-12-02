@@ -76,6 +76,8 @@
 .hd-st.done { background: var(--hd-done-soft); color: var(--hd-done); }
 .hd-st.defect { background: var(--hd-amber-soft); color: var(--hd-amber-txt); }
 .hd-st.fixed { background: var(--hd-blue2-soft); color: var(--hd-blue2); }
+.hd-st.repaired { background: #efe8f7; color: #6b3fa0; }
+.hd-rep { font-size: 14px; font-weight: 700; color: #6b3fa0; }
 
 /* плитка: нажатие раскрывает подробности на месте */
 .hd-tile { background: var(--hd-tile); border-radius: 16px; padding: 14px; display: flex; flex-direction: column; gap: 8px; min-width: 0;
@@ -251,3 +253,30 @@ button.hd-dayhdr { cursor: pointer; }
   .hd-chips.one.mt .lg { display: none; }
   .hd-chips.one.mt .sm { display: inline; }
 }
+
+/* Значок «есть фото» в свёрнутой плитке заявки */
+.hd-mcount { margin-top: 4px; color: #7d726a; }
+
+/* Плановые: отметка о комментариях и комментарий у каждого фото */
+.hd-cmts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
+.hd-cmts .hd-kv { font-size: 14px; display: inline-flex; align-items: center; gap: 4px; }
+.hd-cmt { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 700; border-radius: 999px; padding: 2px 9px; background: #efe9e3; color: var(--hd-soft); }
+.hd-cmt.on { background: #e3eefc; color: #1e4f8a; }
+.hd-cmt .hd-ic, .hd-cmts .hd-ic { width: 15px; height: 15px; margin: 0; }
+.hd-phl { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.hd-phr { display: flex; gap: 10px; align-items: flex-start; }
+.hd-phr .hd-thumbs { flex: none; overflow: visible; }
+.hd-phr .hd-note { flex: 1; min-width: 0; }
+.hd-phr .hd-note.none { padding-top: 8px; }
+.hd-orig { margin-top: 4px; font-size: 13px; color: var(--hd-soft); }
+/* Номер, проверенный за последние 7 дней: серая галочка и дата, включается после вопроса */
+.hd-chp.sel.recent:not(.on) { background: #fbf3e6; border-color: #e3c99b; color: #8a6a2e; }
+.hd-chp.sel.recent:not(.on) .hd-ic { color: #c2a56f; }
+.hd-last { margin-inline-start: 4px; font-size: 11px; font-weight: 600; opacity: .8; }
+
+/* выбор номеров для плановых: число номеров в строке и тихая кнопка «Отметить всё здание/этаж» внутри списка */
+.hd-grp-n { font-size: 13px; color: var(--hd-soft); white-space: nowrap; }
+.hd-markall { align-self: flex-start; display: inline-block; margin: 0 10px 8px; padding: 4px 10px; min-height: 32px;
+  border: 1px dashed #cfc4ba; border-radius: 8px; background: transparent; color: var(--hd-soft); font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer; }
+.hd-grp-b > .hd-markall { margin: 0; }
+.hd-markall.on { color: var(--hd-ink); border-style: solid; }

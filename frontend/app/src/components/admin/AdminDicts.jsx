@@ -34,17 +34,20 @@ export default function AdminDicts({ lang }) {
     const LANGS = data?.langs || [lang];
     const has = (f) => fields.includes(f);
     const nameOf = (item) => item[col(dict, lang)] || LANGS.map(l => item[col(dict, l)]).find(Boolean) || item.key;
+    // Языки отеля, на которые нет перевода (автоперевод не сработал): поле пустое
+    const noTr = (item) => LANGS.filter(l => !(dict === 'assets' && l === 'en'))
+        .filter(l => has(col(dict, l)) && !String(item[col(dict, l)] || '').trim());
 
     const openNew = () => {
         if (form && form.key === null) { setForm(null); return; }
         const values = {};
-        fields.forEach(f => { values[f] = f === 'requires_ocr' ? 0 : ''; });
+        fields.forEach(f => { values[f] = f === 'requires_ocr' || f === 'only_extra' ? 0 : ''; });
         setForm({ key: null, values });
         setMsg(null);
     };
     const openEdit = (item) => {
         const values = {};
-        fields.forEach(f => { values[f] = item[f] ?? (f === 'requires_ocr' ? 0 : ''); });
+        fields.forEach(f => { values[f] = item[f] ?? (f === 'requires_ocr' || f === 'only_extra' ? 0 : ''); });
         setForm({ key: item.key, values });
         setMsg(null);
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -88,6 +91,15 @@ export default function AdminDicts({ lang }) {
         else if (d.message !== 'in_use') setMsg({ ok: false, text: errText(t, d) });
     };
 
+    // Порядок пунктов чек-листа (общий для всех номеров)
+    const move = async (item, dir) => {
+        setBusy(true);
+        const d = await api(`${API}?action=move`, { dict, key: item.key, dir });
+        setBusy(false);
+        if (d.success) load(); else setMsg({ ok: false, text: errText(t, d) });
+    };
+    const canMove = dict === 'checklist' && !filter;
+
     const flip = (k) => setOpen(s => { const n = new Set(s); n.has(k) ? n.delete(k) : n.add(k); return n; });
     const items = (data?.items || []).filter(i => !filter || LANGS.some(l => String(i[col(dict, l)] || '').toLowerCase().includes(filter.toLowerCase())));
     const ocrOn = form && !!Number(form.values.requires_ocr);
@@ -97,6 +109,7 @@ export default function AdminDicts({ lang }) {
         <>
             <div className="ad-pad"><Pills value={dict} onChange={setDict} items={[['routine', t.dict_routine], ['checklist', t.dict_checklist], ['assets', t.dict_assets]]} /></div>
             <div className="ad-pad ad-hint">{t['dict_' + dict + '_d']}</div>
+            {dict === 'checklist' && <div className="ad-pad ad-hint">{filter ? t.order_search : t.order_hint}</div>}
 
             <div className="ad-list">
                 <div className="ad-top">
@@ -125,6 +138,12 @@ export default function AdminDicts({ lang }) {
                         <div className="ad-btnrow">
                             <button type="button" className="ad-btn" onClick={translate} disabled={translating}><Ic n="globe" />{translating ? t.translating : t.translate}</button>
                         </div>
+                        {has('only_extra') && (
+                            <>
+                                <Toggle on={!!Number(form.values.only_extra)} onChange={v => setVal('only_extra', v ? 1 : 0)}>{t.only_extra}</Toggle>
+                                <div className="ad-hint">{t.only_extra_d}</div>
+                            </>
+                        )}
                         {has('requires_ocr') && (
                             <>
                                 <Toggle on={ocrOn} onChange={v => setVal('requires_ocr', v ? 1 : 0)}>{t.requires_ocr}</Toggle>
@@ -145,10 +164,11 @@ export default function AdminDicts({ lang }) {
                     </form>
                 )}
 
+                {data && items.some(i => noTr(i).length > 0) && <div className="ad-hint" style={{ marginBottom: 10 }}>{t.no_tr_hint}</div>}
                 {!data ? <div className="ad-empty">{t.loading}</div> : (
                     <div className="ad-grid">
                         {items.length === 0 && <div className="ad-empty ad-full">{t.empty}</div>}
-                        {items.map(i => {
+                        {items.map((i, idx) => {
                             const k = String(i.key);
                             const isOpen = wide !== open.has(k);
                             const ocr = !!Number(i.requires_ocr);
@@ -158,9 +178,17 @@ export default function AdminDicts({ lang }) {
                                         onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(k); } }}>
                                         <div className="txt">
                                             <div className="wk-place md">{ocr && <Ic n="gauge" />}{nameOf(i)}</div>
+                                            {noTr(i).length > 0 && <div className="wk-sub" style={{ color: 'var(--urgent, #d63c3c)', fontWeight: 700 }}>{t.no_tr} <bdi>{noTr(i).map(l => l.toUpperCase()).join(', ')}</bdi></div>}
+                                            {!!Number(i.only_extra) && <div className="wk-sub">{t.extra_rooms}: <b>{i.rooms || 0}</b></div>}
                                             {ocr ? <div className="wk-sub">{t['ocr_' + i.ocr_type] || i.ocr_type || ''}</div>
                                                 : dict === 'assets' ? <div className="wk-sub">{t.term_en}: <span className="ad-mono">{i.key}</span></div> : null}
                                         </div>
+                                        {canMove && (
+                                            <span className="ad-order" onClick={e => e.stopPropagation()}>
+                                                <button type="button" className="ad-btn sm" aria-label={t.move_up} title={t.move_up} disabled={busy || idx === 0} onClick={() => move(i, -1)}>↑</button>
+                                                <button type="button" className="ad-btn sm" aria-label={t.move_down} title={t.move_down} disabled={busy || idx === items.length - 1} onClick={() => move(i, 1)}>↓</button>
+                                            </span>
+                                        )}
                                         <span className={'ad-num' + (i.usage ? '' : ' empty')} title={t.usage}>{i.usage || 0}</span>
                                     </div>
                                     {isOpen && (

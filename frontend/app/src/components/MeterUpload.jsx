@@ -44,34 +44,35 @@ export default function MeterUpload({ lang = 'en' }) {
     const loadRecent = useCallback(async () => {
         const to = iso(new Date());
         try {
-            const res = await fetch(`/backend/api/get_meter_report.php?from=${addDays(to, -13)}&to=${to}&lang=ru`);
+            const res = await fetch(`/backend/api/get_meter_report.php?from=${addDays(to, -13)}&to=${to}&lang=${lang}`);
             const data = await res.json();
             if (data.success) setRecent(data);
         } catch { /* без сети — просто не покажем таблицу */ }
-    }, []);
+    }, [lang]);
 
     useEffect(() => {
         (async () => {
             try {
-                const res = await fetch(`${API}?action=init`);
+                const res = await fetch(`${API}?action=init&lang=${lang}`);
                 const data = await res.json();
                 if (data.success) {
+                    // Смена языка: названия счётчиков обновляются, уже выбранные фото остаются
                     setMeters(data.meters);
-                    setSlots(Object.fromEntries(data.meters.map(m => [m.id, { ...emptySlot }])));
+                    setSlots(s => Object.fromEntries(data.meters.map(m => [m.id, s[m.id] || { ...emptySlot }])));
                 } else setMessage({ ok: false, text: data.message || m_.no_access });
             } catch {
                 setMessage({ ok: false, text: m_.no_net });
             }
         })();
         loadRecent();
-    }, [loadRecent]);
+    }, [loadRecent, lang]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const patch = (id, p) => setSlots(s => ({ ...s, [id]: { ...s[id], ...p } }));
 
     const loadExisting = async (date) => {
         if (!date || existing[date]) return;
         try {
-            const res = await fetch(`${API}?action=day&date=${date}`);
+            const res = await fetch(`${API}?action=day&date=${date}&lang=${lang}`);
             const data = await res.json();
             if (data.success) setExisting(e => ({ ...e, [date]: data.values || {} }));
         } catch { /* не критично */ }
@@ -103,7 +104,7 @@ export default function MeterUpload({ lang = 'en' }) {
         await enqueue(async () => {
             patch(meter.id, { status: 'ocr' });
             try {
-                const res = await fetch(`${API}?action=ocr`, { method: 'POST', body: fd });
+                const res = await fetch(`${API}?action=ocr&lang=${lang}`, { method: 'POST', body: fd });
                 const data = await res.json();
                 if (!data.success) {
                     patch(meter.id, { status: 'error', error: data.message || m_.err });
@@ -153,7 +154,7 @@ export default function MeterUpload({ lang = 'en' }) {
         await enqueue(async () => {
             patch(meter.id, { status: 'ocr' });
             try {
-                const res = await fetch(`${API}?action=reocr`, {
+                const res = await fetch(`${API}?action=reocr&lang=${lang}`, {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ action: 'reocr', task_id: meter.id, url }),
                 });
@@ -192,7 +193,7 @@ export default function MeterUpload({ lang = 'en' }) {
         setSaving(true);
         setMessage(null);
         try {
-            const res = await fetch(API, {
+            const res = await fetch(`${API}?lang=${lang}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({

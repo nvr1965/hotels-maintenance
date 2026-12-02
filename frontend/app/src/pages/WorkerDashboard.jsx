@@ -13,7 +13,7 @@ import { uiText, dirOf, localeOf } from '../i18n';
 import OfflineBanner, { useOutbox } from '../offline/OfflineBanner';
 import { saveFile, deleteFile, uploadNow, makeOp, submitOrQueue, pendingOps, ServerError } from '../offline/outbox';
 import AppHeader from '../components/work/AppHeader';
-import { UrgentList, RoutineList, PlannedList, PhotoViewer } from '../components/work/WorkTiles';
+import { UrgentList, RoutineList, PlannedList, PhotoViewer, RemoveRoomConfirm } from '../components/work/WorkTiles';
 import { Icon, StatusBadge, CheckBadge, Thumbs, useToast, fmtStamp } from '../components/head/HeadKit';
 
 
@@ -38,6 +38,8 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     const isHeadPanel = isHead && !isAdmin;
     const [headMode, setHeadMode] = useState(isViewer || (isHeadPanel && !startInWork) ? 'reports' : 'work');
     const showReports = isHead && (headMode === 'reports' || isViewer);
+    // Плановые задачи создаёт и убирает руководитель, а также исполнитель (так же, как руководитель)
+    const canPlan = (isHead && !isViewer) || String(user.role).trim().toLowerCase() === 'worker';
 
     const [activeTab, setActiveTab] = useState('urgent');
     const [tasks, setTasks] = useState({ urgent: [], planned: [], routine: [] });
@@ -70,6 +72,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     const [selectedWorkerIds, setSelectedWorkerIds] = useState([]);
     const [selectedRoomIds, setSelectedRoomIds] = useState([]);
     const [plannedSubmitting, setPlannedSubmitting] = useState(false);
+    const plannedSubmitRef = useRef(false);
     const [expandedBuildings, setExpandedBuildings] = useState(() => new Set());
     const [expandedFloors, setExpandedFloors] = useState(() => new Set());
 
@@ -127,6 +130,82 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         return out;
     };
 
+    // Задачи, в которых исполнитель уже что-то отметил/ввёл, но ещё не закрыл.
+    // При перезагрузке списка (смена языка, фоновое обновление) их ввод не сбрасываем.
+    const editedRef = useRef(new Set());
+    const markEdited = (key) => { editedRef.current.add(String(key)); };
+    const dropEdited = (key) => { editedRef.current.delete(String(key)); };
+
+    // Свежие данные с сервера + то, что исполнитель уже ввёл.
+    // Пункты чек-листа берём новые (тексты на текущем языке), а статусы — введённые.
+    // Отметки чек-листа плановой проверки уходят на сервер сразу (planned_marks.php), чтобы все,
+    // кто работает в номере, видели их. Пока отметка не дошла до сервера (или только что ушла),
+    // в этом телефоне берём свою; остальное — с сервера, то есть и чужие отметки.
+    const pendingMarksRef = useRef(new Map());   // 'task:check' → { task_id, check_id, status }
+    const sentMarksRef = useRef(new Map());      // 'task:check' → время отправки (мс)
+    const markIsMine = (taskId, checkId) => {
+        const k = `${taskId}:${checkId}`;
+        if (pendingMarksRef.current.has(k)) return true;
+        const t = sentMarksRef.current.get(k);
+        return !!t && Date.now() - t < 15000;
+    };
+    const flushMarksRef = useRef(null);
+    const flushMarks = async () => {
+        if (flushMarksRef.current) return flushMarksRef.current;
+        const batch = [...pendingMarksRef.current.entries()];
+        if (!batch.length) return;
+        const p = (async () => {
+            try {
+                const res = await fetch('/backend/api/planned_marks.php', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ marks: batch.map(([, m]) => m) })
+                });
+                const data = res.ok ? await res.json() : null;
+                if (data?.success) {
+                    const now = Date.now();
+                    batch.forEach(([k, m]) => {
+                        if (pendingMarksRef.current.get(k) === m) pendingMarksRef.current.delete(k);
+                        sentMarksRef.current.set(k, now);
+                    });
+                }
+            } catch { /* нет сети — отправим при следующем обновлении или вместе с закрытием номера */ }
+            finally { flushMarksRef.current = null; }
+        })();
+        flushMarksRef.current = p;
+        return p;
+    };
+    const queueMarks = (taskId, items) => {
+        if (!(tasks.planned || []).some(t => t.id === taskId)) return; // только плановые
+        items.forEach(({ id, status, comment }) => {
+            const k = `${taskId}:${id}`;
+            const prev = pendingMarksRef.current.get(k);
+            const m = { task_id: taskId, check_id: id, status };
+            if (comment !== undefined) m.comment = comment;
+            else if (prev && prev.comment !== undefined) m.comment = prev.comment;
+            pendingMarksRef.current.set(k, m);
+        });
+        flushMarks();
+    };
+
+    const mergeEdited = (fresh, mine, key) => {
+        const mineChk = new Map((mine.checklist || []).map(i => [String(i.id), i]));
+        const isPlanned = (tasks.planned || []).some(t => String(t.id) === String(key));
+        return {
+            ...fresh,
+            isDone: mine.isDone,
+            notes: mine.notes ?? fresh.notes,
+            media: mine.media || [],
+            ocr: mine.ocr ?? fresh.ocr,
+            isRepeat: !!mine.isRepeat,
+            checklist: (fresh.checklist || []).map(item => {
+                const m = mineChk.get(String(item.id));
+                // Плановая: своя отметка — только пока она не дошла до сервера; иначе свежая с сервера (в т.ч. чужая)
+                if (isPlanned && m && !markIsMine(key, item.id)) return item;
+                return m ? { ...item, status: m.status, ...(m.done !== undefined ? { done: m.done } : {}), ...(m.comment !== undefined ? { comment: m.comment, comment_tr: m.comment === item.comment ? item.comment_tr : undefined } : {}) } : item;
+            })
+        };
+    };
+
     const applyTasksData = (data) => {
         setTasks(overlayQueued(data.tasks));
         const initialStates = {};
@@ -151,19 +230,34 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                 const local = (prev[k]?.media || []).filter(m => m && m.localId);
                 const q = queuedRef.current;
                 const closed = String(k).startsWith('r') ? q.has(`routine:${String(k).slice(1)}`) : (q.has(`urgent:${k}`) || q.has(`planned:${k}`));
-                if (local.length && initialStates[k] && !closed) {
+                if (!initialStates[k] || closed) {
+                    if (closed || !initialStates[k]) editedRef.current.delete(String(k));
+                    return;
+                }
+                if (editedRef.current.has(String(k))) {
+                    initialStates[k] = mergeEdited(initialStates[k], prev[k], k);
+                } else if (local.length) {
                     initialStates[k] = { ...prev[k] };
                 }
             });
             return initialStates;
+        });
+        // Открытая регламентная задача — подставляем её свежую версию (название на новом языке)
+        setRoutineView(v => {
+            if (!v) return v;
+            const fresh = (data.tasks.routine || []).find(t => t.id === v.task.id);
+            return fresh ? { ...v, task: { ...fresh, _queued: v.task._queued } } : v;
         });
         const loadedDate = data.today || jerusalemToday();
         loadedDateRef.current = loadedDate;
         setTodayStr(loadedDate);
     };
 
+    const loadedOnceRef = useRef(false);
     const loadWorkerTasks = async (silent = false) => {
-        if (!silent) setIsLoading(true);
+        // Список уже на экране (например, сменили язык) — обновляем на месте, без «Загрузка…»,
+        // чтобы открытый номер не сворачивался
+        if (!silent && !loadedOnceRef.current) setIsLoading(true);
         const workerId = user.id || 1;
         await syncQueued().catch(() => {});
         try {
@@ -172,6 +266,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
             const data = await res.json();
             if (data.success) {
                 applyTasksData(data);
+                loadedOnceRef.current = true;
                 try { localStorage.setItem(tasksCacheKey(workerId, lang), JSON.stringify(data)); } catch { /* нет места */ }
             }
         } catch (e) {
@@ -179,7 +274,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
             console.error("Ошибка загрузки задач:", e);
             try {
                 const cached = JSON.parse(localStorage.getItem(tasksCacheKey(workerId, lang)) || 'null');
-                if (cached?.success && !silent) applyTasksData(cached);
+                if (cached?.success && !silent) { applyTasksData(cached); loadedOnceRef.current = true; }
                 else if (cached?.success) setTasks(prev => overlayQueued(prev));
             } catch { /* ignore */ }
         } finally {
@@ -212,6 +307,21 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
             });
         } catch { /* нет сети — обновимся позже */ }
     };
+
+    // Плановые: пока открыта эта вкладка, раз в 8 секунд отправляем свои отметки и подтягиваем чужие
+    // (несколько исполнителей в одном номере видят отметки друг друга)
+    const plannedPollRef = useRef(null);
+    plannedPollRef.current = async () => {
+        if (document.visibilityState !== 'visible') return;
+        await flushMarks();
+        loadWorkerTasks(true);
+    };
+    const hasPlanned = (tasks.planned || []).length > 0;
+    useEffect(() => {
+        if (activeTab !== 'planned' || showReports || !hasPlanned) return;
+        const timer = setInterval(() => plannedPollRef.current?.(), 8000);
+        return () => clearInterval(timer);
+    }, [activeTab, showReports, hasPlanned]);
 
     const openUrgentTab = () => {
         setHeadMode('work');
@@ -286,12 +396,13 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         setSelectedRoomIds([]);
         setExpandedBuildings(new Set());
         setExpandedFloors(new Set());
-        if (plannedFormData) return; // уже загружено в этой сессии
+        // Загружаем заново при каждом открытии: номера, где уже есть плановые задачи, сервер не отдаёт
+        setPlannedFormData(null);
         setPlannedFormLoading(true);
         try {
             const res = await fetch(`/backend/api/get_planned_form_data.php?lang=${user.lang || 'en'}`);
             const data = await res.json();
-            if (data.success) setPlannedFormData({ workers: data.workers || [], buildings: data.buildings || [] });
+            if (data.success) setPlannedFormData({ workers: data.workers || [], buildings: data.buildings || [], busy: Number(data.busy) || 0, doneToday: Number(data.done_today) || 0 });
         } catch (e) {
             alert(errText(lang, 'network'));
         } finally {
@@ -302,9 +413,14 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     const toggleWorker = (id) => {
         setSelectedWorkerIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
     };
-    const toggleRoom = (id) => {
+    // Номер, проверенный за последние 7 дней (r.last — дата), включаем только после вопроса
+    const [askRecent, setAskRecent] = useState(null);
+    const toggleRoom = (id, room) => {
+        if (room?.last && !selectedRoomIds.includes(id)) { setAskRecent(room); return; }
         setSelectedRoomIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
     };
+    const recentIds = new Set((plannedFormData?.buildings || []).flatMap(b => b.floors.flatMap(f => f.rooms.filter(r => r.last).map(r => r.id))));
+    const daysAgo = (ymd) => Math.round((Date.parse(hotelToday()) - Date.parse(ymd)) / 86400000);
     const allRoomIds = () => (plannedFormData?.buildings || []).flatMap(b => b.floors.flatMap(f => f.rooms.map(r => r.id)));
     const buildingRoomIds = (bName) => (plannedFormData?.buildings || []).find(b => b.name === bName)?.floors.flatMap(f => f.rooms.map(r => r.id)) || [];
     const floorRoomIds = (bName, fName) => (plannedFormData?.buildings || []).find(b => b.name === bName)?.floors.find(f => f.name === fName)?.rooms.map(r => r.id) || [];
@@ -325,15 +441,33 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     };
     const countSelected = (ids) => ids.filter(id => selectedRoomIds.includes(id)).length;
 
-    const toggleAllRooms = (select) => setSelectedRoomIds(select ? allRoomIds() : []);
-    const toggleGroupRooms = (ids) => {
+    // «Выбрать все / здание / этаж» недавно проверенные номера не берут — их отмечают вручную
+    const toggleAllRooms = (select) => setSelectedRoomIds(prev => select ? [...new Set([...prev.filter(id => recentIds.has(id)), ...allRoomIds().filter(id => !recentIds.has(id))])] : []);
+    const toggleGroupRooms = (allIds) => {
+        const ids = allIds.filter(id => !recentIds.has(id));
+        if (ids.length === 0) return;
         const allSelected = ids.every(id => selectedRoomIds.includes(id));
         setSelectedRoomIds(prev => allSelected ? prev.filter(id => !ids.includes(id)) : [...new Set([...prev, ...ids])]);
+    };
+
+    // Отметка всего здания/этажа — второстепенная кнопка внутри раскрытого списка.
+    // Нажатие на строку здания/этажа только раскрывает список.
+    const groupMarkBtn = (allIds, markLbl, unmarkLbl) => {
+        const ids = allIds.filter(id => !recentIds.has(id));
+        if (ids.length === 0) return null;
+        const allSel = ids.every(id => selectedRoomIds.includes(id));
+        return (
+            <button type="button" className={'hd-markall' + (allSel ? ' on' : '')} onClick={() => toggleGroupRooms(allIds)}>
+                {allSel ? unmarkLbl : markLbl} (<bdi>{ids.length}</bdi>)
+            </button>
+        );
     };
 
     const submitPlannedCreate = async () => {
         if (selectedWorkerIds.length === 0) { showToast(text.err_select_worker); return; }
         if (selectedRoomIds.length === 0) { showToast(text.err_select_room); return; }
+        if (plannedSubmitRef.current) return; // двойное нажатие — второй раз не отправляем
+        plannedSubmitRef.current = true;
         setPlannedSubmitting(true);
         try {
             const res = await fetch('/backend/api/create_planned_tasks.php', {
@@ -353,6 +487,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         } catch (e) {
             alert(errText(lang, 'network'));
         } finally {
+            plannedSubmitRef.current = false;
             setPlannedSubmitting(false);
         }
     };
@@ -401,6 +536,50 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         }
     };
 
+    // Повторы выполненных плановых задач в отчёте: удалить после подтверждения (копия остаётся в архиве базы)
+    const [askDoneDup, setAskDoneDup] = useState(null);
+    const [dupBusy, setDupBusy] = useState(false);
+    const removeDoneDuplicates = async (ids) => {
+        setAskDoneDup(null);
+        setDupBusy(true);
+        try {
+            const res = await fetch('/backend/api/remove_done_duplicates.php', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ from: plannedReportFilter.from, to: plannedReportFilter.to, ids })
+            });
+            const data = await res.json().catch(() => null);
+            if (!data?.success) alert(errText(lang, 'remove_failed', data?.message));
+            else showToast(`${text.rep_dup_done}: ${data.removed}`);
+        } catch {
+            alert(errText(lang, 'network'));
+        } finally {
+            setDupBusy(false);
+            loadPlannedReport();
+        }
+    };
+
+    // Одна ошибочно занесённая выполненная плановая проверка: удалить после подтверждения (копия в архиве базы)
+    const [askDelDone, setAskDelDone] = useState(null);
+    const [delDoneBusy, setDelDoneBusy] = useState(null);
+    const removeDoneTask = async (id) => {
+        setAskDelDone(null);
+        setDelDoneBusy(id);
+        try {
+            const res = await fetch('/backend/api/remove_done_task.php', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id })
+            });
+            const data = await res.json().catch(() => null);
+            if (!data?.success) alert(errText(lang, 'delete_failed', data?.message));
+            else showToast(text.rep_del_done);
+        } catch {
+            alert(errText(lang, 'network'));
+        } finally {
+            setDelDoneBusy(null);
+            loadPlannedReport();
+        }
+    };
+
     const loadPlannedReport = async (filter = plannedReportFilter) => {
         setPlannedReport(prev => ({ ...prev, loading: true, error: null }));
         try {
@@ -439,6 +618,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     const openRoutine = (task, repeat = false) => {
         if (repeat) {
             // Повтор: чистая форма (без старых фото и примечаний)
+            markEdited('r' + task.id);
             setTaskState(prev => ({
                 ...prev,
                 ['r' + task.id]: { isDone: true, notes: '', checklist: [], media: [], ocr: null, isRepeat: true }
@@ -448,15 +628,18 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     };
 
     const handleCheckboxChange = (taskId) => {
+        markEdited(taskId);
         setTaskState(prev => ({
             ...prev,
             [taskId]: { ...prev[taskId], isDone: !prev[taskId]?.isDone }
         }));
     };
 
-    // Статус пункта чек-листа номера: 'pending' (не проверено) | 'ok' (проверено) | 'fixed' (заменено)
-    // ('defect' в БД тоже поддерживается и показывается в отчёте, но из этого экрана пока не ставится)
+    // Статус пункта чек-листа номера: 'pending' (не проверено) | 'ok' (норма) | 'defect' (нужна замена)
+    // | 'fixed' (заменено) | 'repaired' (отремонтировано)
     const handleChecklistItemStatus = (taskId, itemId, status) => {
+        markEdited(taskId);
+        queueMarks(taskId, [{ id: itemId, status }]);
         setTaskState(prev => {
             const currentTaskState = prev[taskId] || { checklist: [] };
             const updatedChecklist = currentTaskState.checklist.map(item =>
@@ -469,7 +652,19 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         });
     };
 
+    // Комментарий к пункту чек-листа (плановые): сохраняется, когда закрывают окно пункта
+    const handleChecklistComment = (taskId, itemId, comment, status) => {
+        markEdited(taskId);
+        const cur = (taskState[taskId]?.checklist || []).find(i => i.id === itemId);
+        queueMarks(taskId, [{ id: itemId, status: status !== undefined ? status : cur ? (cur.status || (cur.done ? 'ok' : 'pending')) : 'pending', comment }]);
+        setTaskState(prev => {
+            const st = prev[taskId] || { checklist: [] };
+            return { ...prev, [taskId]: { ...st, checklist: (st.checklist || []).map(i => i.id === itemId ? { ...i, comment, comment_tr: undefined } : i) } };
+        });
+    };
+
     const handleNotesChange = (taskId, textVal) => {
+        markEdited(taskId);
         setTaskState(prev => ({
             ...prev,
             [taskId]: { ...prev[taskId], notes: textVal }
@@ -489,6 +684,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
 
     const handleAddMedia = async (taskId, type, dataUrlOrFile) => {
         setIsCameraOpenFor(null);
+        markEdited(taskId);
 
         let blob;
         try {
@@ -533,7 +729,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         try {
             const url = await uploadNow(blob, type);
             // Дошло — дальше задача ссылается на файл на сервере, копию в телефоне можно убрать
-            setMediaItem(taskId, localId, () => ({ type, url }));
+            setMediaItem(taskId, localId, (m) => { const { localId: _l, ...rest } = m; return { ...rest, type, url }; });
             deleteFile(localId);
         } catch (e) {
             if (e instanceof ServerError) {
@@ -545,7 +741,28 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         }
     };
 
+    // Комментарий к одному фото (плановые): хранится прямо в элементе media как comment
+    const handleMediaComment = (taskId, index, textVal) => {
+        markEdited(taskId);
+        setTaskState(prev => {
+            const media = prev[taskId]?.media || [];
+            return {
+                ...prev,
+                [taskId]: {
+                    ...prev[taskId],
+                    media: media.map((m, i) => {
+                        if (i !== index) return m;
+                        const item = typeof m === 'string' ? { type: 'photo', url: m } : { ...m };
+                        item.comment = textVal;
+                        return item;
+                    })
+                }
+            };
+        });
+    };
+
     const handleDeleteMedia = (taskId, index) => {
+        markEdited(taskId);
         setTaskState(prev => {
             const currentMedia = prev[taskId]?.media || [];
             const removed = currentMedia[index];
@@ -619,7 +836,10 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         let result;
         try {
             // Сразу на сервер; нет связи — в очередь на телефоне, уйдёт само
-            result = await submitOrQueue(makeOp(user.id, 'close', payload));
+            // Подпись для очереди: что именно ждёт отправки (видно в «Подробнее»)
+            const lt = routineTask || [...(tasks.urgent || []), ...(tasks.planned || [])].find(t => t.id === taskId);
+            const opLabel = lt ? [lt.location || lt.room || lt.asset_key, lt.description || lt.name].filter(Boolean).join(' · ') : '';
+            result = await submitOrQueue(makeOp(user.id, 'close', payload, opLabel));
         } catch (e) {
             if (e instanceof ServerError) alert(errText(lang, 'close_failed', e.message));
             else alert(errText(lang, 'network'));
@@ -632,6 +852,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         if (taskType === 'routine') dropRepeat(taskId);
 
         if (result.queued) {
+            dropEdited(stateKey);
             // Показываем задачу закрытой, как будто сервер уже ответил
             if (payload.is_done) {
                 queuedRef.current.add(`${taskType}:${taskId}`);
@@ -661,6 +882,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
             // Обычная задача, фото счётчика (показание впишет администратор)
             // либо подтверждённое значение из старого окна проверки ИИ.
             // Без окна «Заявка закрыта» — задача просто исчезает из списка.
+            dropEdited(stateKey);
             setSelectedRoomTask(null);
             setRoutineView(null);
             loadWorkerTasks(true);
@@ -668,6 +890,86 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     };
 
     const handleCloseTask = (taskId, taskType) => submitClose(taskId, taskType);
+
+    // Руководитель: убрать дубли (один номер в списке несколько раз), остаётся по одной задаче на номер
+    const removePlannedDuplicates = async () => {
+        try {
+            const res = await fetch('/backend/api/remove_planned_duplicates.php', { method: 'POST' });
+            const data = await res.json().catch(() => null);
+            if (!data?.success) { alert(errText(lang, 'remove_failed', data?.message)); return false; }
+            (data.removed_ids || []).forEach(id => {
+                (taskState[id]?.media || []).forEach(m => { if (m && m.localId) deleteFile(m.localId); });
+                dropEdited(id);
+            });
+            const gone = new Set((data.removed_ids || []).map(Number));
+            setTaskState(prev => { const n = { ...prev }; gone.forEach(id => delete n[id]); return n; });
+            setTasks(prev => ({ ...prev, planned: (prev.planned || []).filter(p => !gone.has(Number(p.id))) }));
+            showToast(`${wt.dupDone}: ${gone.size}`);
+            loadWorkerTasks(true);
+            return true;
+        } catch {
+            alert(errText(lang, 'network'));
+            return false;
+        }
+    };
+
+    // Руководитель: убрать номер из плановой проверки (попал по ошибке). Только при связи с сервером.
+    // Возвращает true, если номер убран.
+    const removePlannedTask = async (task) => {
+        try {
+            const res = await fetch('/backend/api/remove_planned_task.php', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ task_id: task.id })
+            });
+            const data = await res.json().catch(() => null);
+            if (!data?.success) {
+                if (data?.message === 'already_done') loadWorkerTasks(true);
+                alert(errText(lang, data?.message === 'already_done' ? 'remove_done' : 'remove_failed', data?.message && data.message !== 'already_done' ? data.message : undefined));
+                return false;
+            }
+        } catch {
+            alert(errText(lang, 'network'));
+            return false;
+        }
+        (taskState[task.id]?.media || []).forEach(m => { if (m && m.localId) deleteFile(m.localId); });
+        dropEdited(task.id);
+        setTaskState(prev => { const n = { ...prev }; delete n[task.id]; return n; });
+        setTasks(prev => ({ ...prev, planned: (prev.planned || []).filter(p => p.id !== task.id) }));
+        showToast(`${wt.room} ${task.room_name}: ${wt.rmDone}`);
+        loadWorkerTasks(true);
+        return true;
+    };
+
+    // Массово убрать ошибочные плановые задачи (руководитель, сисадмин); копия — в архиве базы
+    const removePlannedMany = async (ids) => {
+        let data = null;
+        try {
+            const res = await fetch('/backend/api/remove_planned_tasks.php', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids })
+            });
+            data = await res.json().catch(() => null);
+        } catch {
+            alert(errText(lang, 'network'));
+            return false;
+        }
+        if (!data?.success) {
+            alert(errText(lang, 'delete_failed', data?.message));
+            loadWorkerTasks(true);
+            return false;
+        }
+        const gone = new Set(data.removed_ids || []);
+        gone.forEach(id => {
+            (taskState[id]?.media || []).forEach(m => { if (m && m.localId) deleteFile(m.localId); });
+            dropEdited(id);
+        });
+        setTaskState(prev => { const n = { ...prev }; gone.forEach(id => delete n[id]); return n; });
+        setTasks(prev => ({ ...prev, planned: (prev.planned || []).filter(p => !gone.has(p.id)) }));
+        showToast(`${wt.selDone}: ${gone.size}`);
+        loadWorkerTasks(true);
+        return true;
+    };
 
     // ---------- НОВЫЙ ЭКРАН ИСПОЛНИТЕЛЯ: плитки ----------
     const wt = uiText('work', lang);
@@ -682,26 +984,38 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
         onClose: handleCloseTask,
         onNotes: handleNotesChange,
         onChecklist: handleChecklistItemStatus,
-        onAllOk: (taskId) => setTaskState(prev => ({
+        onChecklistComment: handleChecklistComment,
+        meId: Number(user.id),
+        onAllOk: (taskId) => {
+            markEdited(taskId);
+            queueMarks(taskId, (taskState[taskId]?.checklist || []).filter(i => (i.status || (i.done ? 'ok' : 'pending')) === 'pending').map(i => ({ id: i.id, status: 'ok' })));
+            setTaskState(prev => ({
             ...prev,
             [taskId]: { ...prev[taskId], checklist: (prev[taskId]?.checklist || []).map(i => (i.status || (i.done ? 'ok' : 'pending')) === 'pending' ? { ...i, status: 'ok' } : i) }
-        })),
+        })); },
         onCamera: (key) => setIsCameraOpenFor(key),
         onDisk: handleUploadFromDisk,
         onDeleteMedia: handleDeleteMedia,
+        onMediaComment: handleMediaComment,
+        onRemovePlanned: canPlan ? removePlannedTask : null,
+        onRemoveDuplicates: canPlan ? removePlannedDuplicates : null,
+        onRemoveMany: isHead && !isViewer ? removePlannedMany : null,
         // Переснять счётчик: убираем снятые фото и снова открываем камеру
         onRetake: (key) => {
             (taskState[key]?.media || []).forEach(m => { if (m && m.localId) deleteFile(m.localId); });
+            markEdited(key);
             setTaskState(prev => ({ ...prev, [key]: { ...prev[key], media: [] } }));
             setIsCameraOpenFor(key);
         },
         // Повтор регламента: чистая форма, прежний результат остаётся в истории
         onRepeat: (task) => {
+            markEdited('r' + task.id);
             setTaskState(prev => ({ ...prev, ['r' + task.id]: { isDone: true, notes: '', checklist: [], media: [], ocr: null, isRepeat: true } }));
             setRepeatIds(prev => new Set(prev).add(task.id));
         },
         onCancelRepeat: (task) => {
             dropRepeat(task.id);
+            dropEdited('r' + task.id);
             setTaskState(prev => ({ ...prev, ['r' + task.id]: { isDone: true, notes: task.notes || '', checklist: [], media: task.media || [], ocr: null, isRepeat: false } }));
         },
         openViewer: (items, index, caption) => setViewer({ items, index, caption })
@@ -760,7 +1074,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     };
 
     const repLabels = { pending: text.rep_status_pending, in_progress: text.rep_status_in_progress, done: text.rep_status_done };
-    const chkLabels = { pending: text.chk_pending, ok: text.chk_ok, defect: text.chk_defect, fixed: text.chk_fixed };
+    const chkLabels = { pending: text.chk_pending, ok: text.chk_ok, defect: text.chk_defect, fixed: text.chk_fixed, repaired: text.chk_repaired };
     const fmtDateOnly = (ymd) => ymd ? fmtYmd(ymd, lang) : '';
     const toggleRep = (k) => setOpenRep(prev => { const n = new Set(prev); n.has(k) ? n.delete(k) : n.add(k); return n; });
     // Плитка раскрывается нажатием (и клавишей Enter/пробел); клики внутри подробностей её не закрывают
@@ -782,6 +1096,10 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
             const k = 'rt' + t.task_type + t.id;
             const isOpen = openRep.has(k);
             const worker = t.worker_name || (t.assigned_workers || []).join(', ') || text.rep_not_assigned;
+            const media = t.media || [];
+            // Фото автора и исполнителя отдельно (старый сервер без деления — всё к исполнителю)
+            const mediaCreator = t.media_creator || [];
+            const mediaWorker = t.media_worker || (t.media_creator ? [] : media);
             return (
                 <div key={k} className={'hd-tile' + (t.task_type === 'current' ? ' u' : '') + (isOpen ? ' open' : '')} {...tileProps(k)}>
                     {isOpen && (
@@ -794,15 +1112,16 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                         <div className="txt">
                             <div className="hd-place">{t.room || '—'}</div>
                             {t.description && <div className="hd-task">{t.description}</div>}
+                            {!isOpen && media.length > 0 && <div className="hd-kv hd-mcount"><Icon n="cam" /><bdi>{media.length}</bdi></div>}
                         </div>
                         <StatusBadge status={t.status} labels={repLabels} />
                     </div>
                     {isOpen && (
                         <div className="hd-more">
-                            <div className="hd-kvs">
-                                <div className="hd-kv"><Icon n="user" />{text.rep_col_creator}: <b>{t.creator_name || '—'}</b></div>
-                                <div className="hd-kv"><Icon n="tool" />{text.rep_col_worker}: <b>{worker}</b></div>
-                            </div>
+                            <div className="hd-kv"><Icon n="user" />{text.rep_col_creator}: <b>{t.creator_name || '—'}</b></div>
+                            {mediaCreator.length > 0 && <Thumbs items={mediaCreator} onOpen={openPhotos(`${t.room || ''} · ${t.creator_name || ''}`)} />}
+                            <div className="hd-kv"><Icon n="tool" />{text.rep_col_worker}: <b>{worker}</b></div>
+                            {mediaWorker.length > 0 && <Thumbs items={mediaWorker} onOpen={openPhotos(`${t.room || ''} · ${worker}`)} />}
                         </div>
                     )}
                 </div>
@@ -951,9 +1270,11 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
     };
 
     // ---------- ОТЧЁТЫ: плановые задачи + покрытие ----------
+    const photoComment = (m) => (m && typeof m === 'object' && typeof m.comment === 'string') ? m.comment.trim() : '';
     const renderPlannedReportView = () => {
         const data = plannedReport.data;
         const cov = data?.coverage;
+        const dupIds = (data?.tasks || []).filter(t => t.dup === 'drop').map(t => t.id);
         return (
             <>
                 <div className="hd-pad">
@@ -980,6 +1301,22 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                             </div>
                         )}
 
+                        {dupIds.length > 0 && (
+                                <div className="hd-pad" style={{ display: 'flex' }}>
+                                    <button type="button" className="wk-rm wk-dupall" style={{ flex: 1 }} disabled={dupBusy}
+                                        onClick={() => setAskDoneDup(dupIds)}>{dupBusy ? wt.rmBusy : text.rep_dup_btn} (<bdi>{dupIds.length}</bdi>)</button>
+                                </div>
+                        )}
+                        {askDelDone && (
+                            <RemoveRoomConfirm t={wt} yes={text.rep_del_yes}
+                                text={text.rep_del_q.replace('{room}', askDelDone.room).replace('{date}', askDelDone.date)}
+                                onCancel={() => setAskDelDone(null)} onConfirm={() => removeDoneTask(askDelDone.id)} />
+                        )}
+                        {askDoneDup && (
+                            <RemoveRoomConfirm t={wt} yes={text.rep_dup_yes} text={text.rep_dup_q.replace('{n}', askDoneDup.length)}
+                                onCancel={() => setAskDoneDup(null)} onConfirm={() => removeDoneDuplicates(askDoneDup)} />
+                        )}
+
                         {(data.tasks || []).length === 0 ? noData : (
                             <div className="hd-list grid">
                                 {data.tasks.map(t => {
@@ -989,6 +1326,11 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                                     const pct = ch.total ? Math.round(ch.checked / ch.total * 100) : 0;
                                     const r = splitRoom(t);
                                     const place = r.building ? `${ht.room} ${r.name}` : r.name;
+                                    // Комментарии: у каждого фото свой (или «Без комментария»), общий признак — есть ли хоть один
+                                    const media = t.media || [];
+                                    const phTotal = t.photo_total ?? media.length;
+                                    const phCmt = t.photo_commented ?? media.filter(m => photoComment(m)).length;
+                                    const hasCmt = t.has_comments ?? (!!t.notes || phCmt > 0 || (t.checklist_items || []).some(it => it.comment));
                                     return (
                                         <div key={t.id} className={'hd-tile' + (ch.defects > 0 ? ' s-amber' : t.status === 'done' ? ' s-green' : '') + (isOpen ? ' open' : '')} {...tileProps(k)}>
                                             {isOpen && (
@@ -1002,6 +1344,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                                                     <div className="hd-place">{place}</div>
                                                     {r.building && <div className="hd-sub2">{ht.bld} {r.building} · {ht.fl} <bdi>{r.floor}</bdi></div>}
                                                     <div className="hd-sub2">{text.rep_assigned}: <b>{(t.assigned_workers || []).join(', ') || text.rep_not_assigned}</b></div>
+                                                    {t.dup && <div className={'wk-dup' + (t.dup === 'keep' ? ' keep' : '')}>{t.dup === 'keep' ? text.rep_dup_keep : text.rep_dup_drop}</div>}
                                                 </div>
                                                 <StatusBadge status={t.status} labels={repLabels} />
                                             </div>
@@ -1010,6 +1353,12 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                                                 <span className="hd-kv"><bdi>{ch.checked}/{ch.total}</bdi> {text.rep_checklist_progress}</span>
                                             </div>
                                             {ch.defects > 0 && <div className="hd-warn"><Icon n="warn" /><bdi>{ch.defects}</bdi> {text.rep_defects}</div>}
+                                            {ch.repaired > 0 && <div className="hd-rep">🔧 <bdi>{ch.repaired}</bdi> {text.rep_repaired}</div>}
+                                            <div className="hd-cmts">
+                                                {phTotal > 0 && <span className="hd-kv"><Icon n="cam" /><bdi>{phTotal}</bdi></span>}
+                                                <span className={'hd-cmt' + (hasCmt ? ' on' : '')}><Icon n="note" />{hasCmt ? text.rep_cmt_yes : text.rep_cmt_no}</span>
+                                                {phTotal > 0 && <span className="hd-kv"><bdi>{phCmt}/{phTotal}</bdi> {text.rep_ph_cmt}</span>}
+                                            </div>
                                             {isOpen && (
                                                 <div className="hd-more">
                                                     <div className="hd-h">{text.rep_detail_title}</div>
@@ -1020,8 +1369,19 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                                                     </div>
                                                     <div>
                                                         <div className="hd-lbl">{text.rep_detail_media}</div>
-                                                        {(t.media || []).length > 0
-                                                            ? <Thumbs items={t.media} onOpen={openPhotos(place)} />
+                                                        {media.length > 0
+                                                            ? (
+                                                                <div className="hd-phl">
+                                                                    {media.map((m, i) => (
+                                                                        <div key={i} className="hd-phr">
+                                                                            <Thumbs items={[m]} onOpen={() => openPhotos(place)(media, i)} />
+                                                                            {photoComment(m)
+                                                                                ? <div className="hd-note">{photoComment(m)}</div>
+                                                                                : <div className="hd-note none">{text.rep_ph_no_cmt}</div>}
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )
                                                             : <div className="hd-note none">{text.rep_detail_no_media}</div>}
                                                     </div>
                                                     <div className="hd-lbl">{text.rep_detail_checklist}</div>
@@ -1035,6 +1395,12 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                                                             ))}
                                                         </div>
                                                     ) : <div className="hd-note none">{text.rep_no_data}</div>}
+                                                    {(t.status === 'done' || t.status === 'completed') && (
+                                                        <button type="button" className="wk-rm" disabled={delDoneBusy === t.id}
+                                                            onClick={() => setAskDelDone({ id: t.id, room: place, date: fmtStamp(t.completed_at || t.created_at) })}>
+                                                            {delDoneBusy === t.id ? wt.rmBusy : text.rep_del_btn}
+                                                        </button>
+                                                    )}
                                                 </div>
                                             )}
                                         </div>
@@ -1103,9 +1469,19 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
 
                         <div className="hd-card">
                             <div className="hd-lbl">{text.select_rooms} (<bdi>{selectedRoomIds.length}</bdi>)</div>
+                            {plannedFormData?.busy > 0 && <div className="hd-hint">{text.busy_hidden} <b><bdi>{plannedFormData.busy}</bdi></b></div>}
+                            {plannedFormData?.doneToday > 0 && <div className="hd-hint">{text.done_today_hidden} <b><bdi>{plannedFormData.doneToday}</bdi></b></div>}
+                            <div className="hd-hint">{text.open_hint}</div>
+                            {recentIds.size > 0 && <div className="hd-hint">{text.recent_hint}</div>}
+                            {askRecent && (
+                                <RemoveRoomConfirm t={wt} yes={text.recent_yes}
+                                    text={text.recent_q.replace('{room}', askRecent.name).replace('{date}', fmtYmd(askRecent.last, lang)).replace('{n}', daysAgo(askRecent.last))}
+                                    onCancel={() => setAskRecent(null)}
+                                    onConfirm={() => { const id = askRecent.id; setAskRecent(null); setSelectedRoomIds(prev => prev.includes(id) ? prev : [...prev, id]); }} />
+                            )}
                             <div className="hd-btnrow">
-                                <button type="button" className="hd-btn sm" onClick={() => toggleAllRooms(true)}>{ht.sel_all}</button>
-                                <button type="button" className="hd-btn sm" onClick={() => toggleAllRooms(false)}>{ht.sel_none}</button>
+                                <button type="button" className="hd-btn sm" onClick={() => toggleAllRooms(true)}>{text.mark_all_rooms}</button>
+                                <button type="button" className="hd-btn sm" onClick={() => toggleAllRooms(false)} disabled={selectedRoomIds.length === 0}>{text.unmark_all_rooms}</button>
                             </div>
                             {buildings.map(b => {
                                 const bOpen = expandedBuildings.has(b.name);
@@ -1120,10 +1496,11 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                                             <b>{text.building_word} {b.name}</b>
                                             {bSelCount > 0 && <i className="hd-cnt">{bSelCount}</i>}
                                             <span className="sp" />
-                                            <button type="button" className="hd-btn sm" onClick={(e) => { e.stopPropagation(); toggleGroupRooms(bIds); }}>{text.select_all_building}</button>
+                                            <small className="hd-grp-n">{text.rooms_n.replace('{n}', bIds.length)}</small>
                                         </div>
                                         {bOpen && (
                                             <div className="hd-grp-b">
+                                                {groupMarkBtn(bIds, text.mark_building, text.unmark_building)}
                                                 {b.floors.map(f => {
                                                     const fKey = b.name + '|' + f.name;
                                                     const fOpen = expandedFloors.has(fKey);
@@ -1138,15 +1515,18 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                                                                 <b>{text.floor_word} {f.name}</b>
                                                                 {fSelCount > 0 && <i className="hd-cnt">{fSelCount}</i>}
                                                                 <span className="sp" />
-                                                                <button type="button" className="hd-btn sm" onClick={(e) => { e.stopPropagation(); toggleGroupRooms(fIds); }}>{text.select_all_floor}</button>
+                                                                <small className="hd-grp-n">{text.rooms_n.replace('{n}', fIds.length)}</small>
                                                             </div>
+                                                            {fOpen && groupMarkBtn(fIds, text.mark_floor, text.unmark_floor)}
                                                             {fOpen && (
                                                                 <div className="hd-chips">
                                                                     {f.rooms.map(r => {
                                                                         const on = selectedRoomIds.includes(r.id);
                                                                         return (
-                                                                            <button key={r.id} type="button" className={'hd-chp sel' + (on ? ' on' : '')} aria-pressed={on} onClick={() => toggleRoom(r.id)}>
-                                                                                {on && <Icon n="check" />}{r.name}
+                                                                            <button key={r.id} type="button" className={'hd-chp sel' + (on ? ' on' : '') + (r.last ? ' recent' : '')} aria-pressed={on} onClick={() => toggleRoom(r.id, r)}
+                                                                                title={r.last ? `${text.recent_last}: ${fmtYmd(r.last, lang)}` : undefined}>
+                                                                                {(on || r.last) && <Icon n="check" />}{r.name}
+                                                                                {r.last && <small className="hd-last"><bdi>{fmtYmd(r.last, lang).slice(0, 5)}</bdi></small>}
                                                                             </button>
                                                                         );
                                                                     })}
@@ -1479,7 +1859,7 @@ export default function WorkerDashboard({ user, onLogout, onChangeLang, onOpenAd
                     <RoutineList ctx={workCtx} list={tasks.routine || []} todayStr={todayStr} />
                 ) : (
                     <PlannedList ctx={workCtx} list={tasks.planned || []}
-                        top={isHead ? <button type="button" className="wk-create" onClick={openPlannedCreate}>{text.create_planned_btn}</button> : null} />
+                        top={canPlan ? <button type="button" className="wk-create" onClick={openPlannedCreate}>{text.create_planned_btn}</button> : null} />
                 )}
 
                 {cameraModal}
