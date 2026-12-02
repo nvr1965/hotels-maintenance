@@ -14,7 +14,7 @@ if (!db_one("SELECT id FROM maintenance_tasks WHERE id = ? AND hotel_id = ?", [$
 
 if (isset($_POST['status'])) {
     $status = (string)$_POST['status'];
-    if (!in_array($status, ['pending', 'ok', 'defect', 'fixed'], true)) api_fail('bad_status');
+    if (!in_array($status, ['pending', 'ok', 'defect', 'fixed', 'repaired'], true)) api_fail('bad_status');
     db_exec("UPDATE task_room_checks SET status = ? WHERE task_id = ? AND check_id = ?", [$status, $task_id, $check_id]);
 }
 

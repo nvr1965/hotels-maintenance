@@ -96,10 +96,34 @@ export async function saveFile(userId, blob, kind) {
     const id = newId();
     const data = await blob.arrayBuffer(); // ArrayBuffer надёжнее Blob в IndexedDB старых iPhone
     await putOne('files', { id, userId, data, mime: blob.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg'), kind, createdAt: Date.now() });
+    localIdOfBlob.set(blob, id);
     return id;
 }
 
+// Фото уходит на сервер в фоне (uploadNow), но закрытие задачи могут поставить в очередь раньше,
+// со ссылкой local:<id>. Поэтому после удачной фоновой отправки запись в телефоне не стираем,
+// а оставляем в ней адрес фото на сервере: очередь возьмёт адрес оттуда (раньше была ошибка file_missing).
+const localIdOfBlob = new WeakMap(); // blob → id записи в files
+const uploadedUrlOf = new Map();     // id записи → url на сервере (фото, уже отправленные в фоне)
+
+// Страница больше не держит это фото (оно ушло на сервер или его убрали из задачи)
 export async function deleteFile(id) {
+    try {
+        const url = uploadedUrlOf.get(id);
+        if (url) {
+            uploadedUrlOf.delete(id);
+            const f = await getOne('files', id);
+            if (f) {
+                await putOne('files', { id, userId: f.userId, url, kind: f.kind, mime: f.mime, createdAt: f.createdAt });
+                return;
+            }
+        }
+        await delOne('files', id);
+    } catch { /* ignore */ }
+}
+
+// Стереть запись насовсем (действие отправлено или удалено, старая запись без действия)
+async function removeFile(id) {
     try { await delOne('files', id); } catch { /* ignore */ }
 }
 
@@ -144,18 +168,23 @@ async function uploadBlob(blob, kind) {
 
 // Отправить файл сразу (обычный путь при хорошей связи). Возвращает url или бросает ошибку.
 export async function uploadNow(blob, kind) {
-    return uploadBlob(blob, kind);
+    const url = await uploadBlob(blob, kind);
+    const id = localIdOfBlob.get(blob);
+    if (id) uploadedUrlOf.set(id, url);
+    return url;
 }
 
 async function uploadStoredFile(id) {
     const f = await getOne('files', id);
     if (!f) throw new ServerError('file_missing');
+    if (f.url) return f.url; // уже на сервере (ушло в фоне)
     return uploadBlob(new Blob([f.data], { type: f.mime }), f.kind);
 }
 
 // Ссылка для показа сохранённого на телефоне фото
 export async function fileObjectUrl(id) {
     const f = await getOne('files', id);
+    if (f && f.url) return f.url;
     return f ? URL.createObjectURL(new Blob([f.data], { type: f.mime })) : null;
 }
 
@@ -173,7 +202,12 @@ const localIdOf = (m) => (m && typeof m === 'object' && typeof m.url === 'string
 
 // Медиа для отправки: server url остаются, у локальных — 'local:<id>'
 export function mediaForQueue(media) {
-    return (media || []).map((m) => (m && typeof m === 'object' && m.localId) ? { type: m.type, url: LOCAL_PREFIX + m.localId } : m);
+    // Остальные поля (например, comment к фото) сохраняем
+    return (media || []).map((m) => {
+        if (!(m && typeof m === 'object' && m.localId)) return m;
+        const { localId, ...rest } = m;
+        return { ...rest, type: m.type, url: LOCAL_PREFIX + localId };
+    });
 }
 
 function mediaKey(kind) { return kind === 'create_urgent' ? 'mediaList' : 'media'; }
@@ -183,7 +217,7 @@ function resolvePayload(op) {
     const key = mediaKey(op.kind);
     const media = (op.payload[key] || []).map((m) => {
         const id = localIdOf(m);
-        return id ? { type: m.type, url: op.uploaded[id] } : m;
+        return id ? { ...m, type: m.type, url: op.uploaded[id] } : m;
     });
     return { ...op.payload, [key]: media, client_op_id: op.id, done_at: op.doneAt };
 }
@@ -217,7 +251,7 @@ export function makeOp(userId, kind, payload, label) {
 
 async function finishOp(op) {
     await delOne('ops', op.id);
-    for (const fid of op.fileIds) await deleteFile(fid);
+    for (const fid of op.fileIds) await removeFile(fid);
 }
 
 // Отправить сейчас, а если связи нет — положить в очередь.
@@ -325,6 +359,18 @@ export async function retryFailed(userId) {
     return flush(userId);
 }
 
+// Отложенные с ошибкой (для окна «Подробнее»)
+export async function failedOps(userId) {
+    return (await pendingOps(userId)).filter((o) => o.error).sort((a, b) => a.createdAt - b.createdAt);
+}
+
+// Удалить действие, которое сервер не принимает (кнопка «Удалить» в подробностях)
+export async function discardOp(userId, opId) {
+    const op = (await pendingOps(userId)).find((o) => o.id === opId);
+    if (op) await finishOp(op);
+    await refreshCounts(userId);
+}
+
 // Фото, снятые без сети, но так и не попавшие в заявку (приложение закрыли, фото удалили)
 async function cleanupOrphans(userId) {
     try {
@@ -333,7 +379,7 @@ async function cleanupOrphans(userId) {
         const files = await getAll('files');
         const now = Date.now();
         for (const f of files) {
-            if (f.userId === userId && !used.has(f.id) && now - f.createdAt > ORPHAN_AGE) await deleteFile(f.id);
+            if (f.userId === userId && !used.has(f.id) && now - f.createdAt > ORPHAN_AGE) await removeFile(f.id);
         }
     } catch { /* ignore */ }
 }

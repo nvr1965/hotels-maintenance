@@ -35,7 +35,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains($_SERVER['CONTENT_TYPE
     $action = $input['action'] ?? $action;
 }
 
-$meters = meter_tasks($db, $hid, $me['lang'] ?? 'en');
+$L = api_lang($me); // язык ответа: ?lang= со страницы, иначе язык входа
+$meters = meter_tasks($db, $hid, $L);
 
 if ($action === 'init') {
     out(['success' => true, 'meters' => array_values($meters), 'today' => date('Y-m-d')]);
@@ -44,7 +45,7 @@ if ($action === 'init') {
 // Что уже есть в базе на дату: все показания каждого счётчика со временем
 if ($action === 'day') {
     $date = app_valid_date($_GET['date'] ?? null);
-    if (!$date) out(['success' => false, 'message' => 'Неверная дата']);
+    if (!$date) out(['success' => false, 'message' => ui_t('msg.bad_date', $L)]);
     $values = [];
     foreach ($meters as $tid => $m) {
         foreach (meter_readings($db, $tid, $date, $date) as $r) $values[$tid][] = ['time' => $r['time'], 'value' => $r['value']];
@@ -58,20 +59,20 @@ require_once __DIR__ . '/../core/meter_ocr.php';
 if ($action === 'ocr') {
     set_time_limit(120);
     $taskId = (int)($_POST['task_id'] ?? 0);
-    if (!isset($meters[$taskId])) out(['success' => false, 'message' => 'Счётчик не найден']);
+    if (!isset($meters[$taskId])) out(['success' => false, 'message' => ui_t('msg.meter_not_found', $L)]);
     $file = $_FILES['file'] ?? null;
-    if (!$file || $file['error'] !== UPLOAD_ERR_OK) out(['success' => false, 'message' => 'Фото не загрузилось (код ' . ($file['error'] ?? '?') . ')']);
-    if ($file['size'] > 20 * 1024 * 1024) out(['success' => false, 'message' => 'Фото больше 20 МБ']);
+    if (!$file || $file['error'] !== UPLOAD_ERR_OK) out(['success' => false, 'message' => ui_t('msg.upload_code', $L, $file['error'] ?? '?')]);
+    if ($file['size'] > 20 * 1024 * 1024) out(['success' => false, 'message' => ui_t('msg.too_big', $L)]);
 
     $info = @getimagesize($file['tmp_name']);
     $ext = match ($info[2] ?? 0) { IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_WEBP => 'webp', default => null };
-    if (!$ext) out(['success' => false, 'message' => 'Нужно фото JPG, PNG или WEBP']);
+    if (!$ext) out(['success' => false, 'message' => ui_t('msg.bad_type', $L)]);
 
     $sub = date('Y-m');
     $dir = METER_UPLOAD_DIR . '/' . $sub;
     if (!is_dir($dir)) @mkdir($dir, 0755, true);
     $name = 'meter' . $taskId . '_' . date('Ymd_His') . '_' . bin2hex(random_bytes(3)) . '.' . $ext;
-    if (!move_uploaded_file($file['tmp_name'], "$dir/$name")) out(['success' => false, 'message' => 'Не удалось сохранить фото на сервере']);
+    if (!move_uploaded_file($file['tmp_name'], "$dir/$name")) out(['success' => false, 'message' => ui_t('msg.save_photo_fail', $L)]);
     $url = METER_UPLOAD_URL . "/$sub/$name";
 
     // Дата съёмки из EXIF (у фото из WhatsApp её обычно нет — тогда страница берёт дату из имени файла)
@@ -84,7 +85,7 @@ if ($action === 'ocr') {
         }
     }
 
-    out(['success' => true, 'url' => $url, 'taken' => $taken] + meter_ocr("$dir/$name", $meters[$taskId]));
+    out(['success' => true, 'url' => $url, 'taken' => $taken] + meter_ocr("$dir/$name", $meters[$taskId], $L));
 }
 
 // Повторное распознавание уже загруженного фото (кнопка «Распознать ещё раз»), без новой загрузки
@@ -92,16 +93,16 @@ if ($action === 'reocr') {
     set_time_limit(120);
     $taskId = (int)($input['task_id'] ?? 0);
     $url = (string)($input['url'] ?? '');
-    if (!isset($meters[$taskId])) out(['success' => false, 'message' => 'Счётчик не найден']);
-    if (!preg_match('#^' . preg_quote(METER_UPLOAD_URL, '#') . '/\d{4}-\d{2}/[\w.-]+$#', $url)) out(['success' => false, 'message' => 'Неверное фото']);
+    if (!isset($meters[$taskId])) out(['success' => false, 'message' => ui_t('msg.meter_not_found', $L)]);
+    if (!preg_match('#^' . preg_quote(METER_UPLOAD_URL, '#') . '/\d{4}-\d{2}/[\w.-]+$#', $url)) out(['success' => false, 'message' => ui_t('msg.bad_photo', $L)]);
     $path = METER_UPLOAD_DIR . substr($url, strlen(METER_UPLOAD_URL));
-    if (!is_file($path)) out(['success' => false, 'message' => 'Фото не найдено на сервере']);
-    out(['success' => true, 'url' => $url] + meter_ocr($path, $meters[$taskId]));
+    if (!is_file($path)) out(['success' => false, 'message' => ui_t('msg.photo_missing', $L)]);
+    out(['success' => true, 'url' => $url] + meter_ocr($path, $meters[$taskId], $L));
 }
 
 if ($action === 'save') {
     $rows = $input['rows'] ?? [];
-    if (!is_array($rows) || !$rows) out(['success' => false, 'message' => 'Нечего записывать']);
+    if (!is_array($rows) || !$rows) out(['success' => false, 'message' => ui_t('msg.nothing_to_save', $L)]);
 
     $saved = 0;
     $errors = [];
@@ -113,9 +114,9 @@ if ($action === 'save') {
         $num    = meter_number($row['value'] ?? null);
         $url    = (string)($row['url'] ?? '');
         $name   = $meters[$taskId]['name'] ?? "#$taskId";
-        if (!isset($meters[$taskId])) { $errors[] = "$name: счётчик не найден"; continue; }
-        if (!$date) { $errors[] = "$name: неверная дата"; continue; }
-        if ($num === null) { $errors[] = "$name: показание не число"; continue; }
+        if (!isset($meters[$taskId])) { $errors[] = ui_t('msg.row_meter_nf', $L, $name); continue; }
+        if (!$date) { $errors[] = ui_t('msg.row_bad_date', $L, $name); continue; }
+        if ($num === null) { $errors[] = ui_t('msg.row_not_number', $L, $name); continue; }
         if ($url !== '' && !preg_match('#^' . preg_quote(METER_UPLOAD_URL, '#') . '/\d{4}-\d{2}/[\w.-]+$#', $url)) $url = '';
 
         $value = rtrim(rtrim(number_format($num, 3, '.', ''), '0'), '.');
@@ -155,7 +156,7 @@ if ($action === 'save') {
             $saved++;
         } catch (PDOException $e) {
             error_log('hotels: meter_upload save: ' . $e->getMessage());
-            $errors[] = "$name: ошибка базы";
+            $errors[] = ui_t('msg.row_db_error', $L, $name);
         }
     }
     out(['success' => $saved > 0, 'saved' => $saved, 'errors' => $errors]);
@@ -182,7 +183,7 @@ if ($action === 'list') {
 // В заметку дописывается, что было; показание дня в регламенте пересчитывается (= последнее за день).
 if ($action === 'edit' || $action === 'clear') {
     $rid = (string)($input['id'] ?? '');
-    if (!preg_match('/^([ls])(\d+)$/', $rid, $mm)) out(['success' => false, 'message' => 'Запись не найдена']);
+    if (!preg_match('/^([ls])(\d+)$/', $rid, $mm)) out(['success' => false, 'message' => ui_t('msg.rec_not_found', $L)]);
     [$kind, $id] = [$mm[1], (int)$mm[2]];
     $stamp = date('d.m.Y H:i');
     $fmt = fn($d) => date('d.m.Y', strtotime($d));
@@ -196,14 +197,14 @@ if ($action === 'edit' || $action === 'clear') {
     // Старое показание только в регламенте — сначала переносим его в историю, дальше правим как обычное
     if ($kind === 's') {
         $srow = db_one("SELECT task_id, target_date::text AS target_date FROM routine_schedule WHERE id = ? AND hotel_id = ?", [$id, $hid]);
-        if (!$srow || !isset($meters[(int)$srow['task_id']])) out(['success' => false, 'message' => 'Запись не найдена']);
+        if (!$srow || !isset($meters[(int)$srow['task_id']])) out(['success' => false, 'message' => ui_t('msg.rec_not_found', $L)]);
         $newId = meter_materialize_day($db, (int)$srow['task_id'], $srow['target_date']);
-        if (!$newId) out(['success' => false, 'message' => 'Запись уже изменилась, обновите страницу']);
+        if (!$newId) out(['success' => false, 'message' => ui_t('msg.rec_changed', $L)]);
         $id = $newId;
     }
 
     $row = db_one("SELECT id, task_id, target_date::text AS target_date, closed_at, ocr_value, notes FROM routine_log WHERE id = ? AND hotel_id = ?", [$id, $hid]);
-    if (!$row || !isset($meters[(int)$row['task_id']])) out(['success' => false, 'message' => 'Запись не найдена']);
+    if (!$row || !isset($meters[(int)$row['task_id']])) out(['success' => false, 'message' => ui_t('msg.rec_not_found', $L)]);
     $taskId = (int)$row['task_id'];
     $unit = $meters[$taskId]['unit'];
     $old = $row['ocr_value'];
@@ -220,9 +221,9 @@ if ($action === 'edit' || $action === 'clear') {
     $num = meter_number($input['value'] ?? null);
     $date = app_valid_date($input['date'] ?? null);
     $time = preg_match('/^\d{2}:\d{2}$/', (string)($input['time'] ?? '')) ? $input['time'] : $oldTime;
-    if ($num === null) out(['success' => false, 'message' => 'Показание должно быть числом']);
-    if (!$date) out(['success' => false, 'message' => 'Неверная дата']);
-    if ($date > date('Y-m-d')) out(['success' => false, 'message' => 'Дата в будущем']);
+    if ($num === null) out(['success' => false, 'message' => ui_t('msg.must_be_number', $L)]);
+    if (!$date) out(['success' => false, 'message' => ui_t('msg.bad_date', $L)]);
+    if ($date > date('Y-m-d')) out(['success' => false, 'message' => ui_t('msg.future_date', $L)]);
     $value = rtrim(rtrim(number_format($num, 3, '.', ''), '0'), '.');
     if ($value === (string)$old && $date === $oldDate && $time === $oldTime) $done(['success' => true, 'unchanged' => true]);
 
@@ -242,4 +243,4 @@ if ($action === 'edit' || $action === 'clear') {
     $done(['success' => true]);
 }
 
-out(['success' => false, 'message' => 'Неизвестное действие']);
+out(['success' => false, 'message' => ui_t('msg.unknown_action', $L)]);

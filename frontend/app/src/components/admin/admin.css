@@ -229,3 +229,9 @@ input[type="date"].ad-fld, input[type="time"].ad-fld { padding: 7px 8px; font-si
 .ad .wk-tile.ad-static .wk-row { cursor: default; }
 .ad-chev { align-self: center; }
 .ad-ph img[src=''] { display: none; }
+
+/* Чек-лист номера: порядок пунктов и пункты, которых в номере нет */
+.ad-order { display: inline-flex; gap: 4px; margin-inline-end: 8px; flex: none; }
+.ad-order .ad-btn { min-height: 38px; min-width: 40px; padding: 4px 8px; font-size: 18px; font-weight: 800; }
+.ad-order .ad-btn:disabled { opacity: .35; }
+.ad-chp.ad-off { text-decoration: line-through; color: #a2968c; background: #f6f1ec; border-style: dashed; }

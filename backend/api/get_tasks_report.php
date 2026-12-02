@@ -11,10 +11,12 @@ if ($from > $to) [$from, $to] = [$to, $from];
 $typeFilter = $_GET['type'] ?? 'all'; // all | current | planned
 
 $rows = db_all("SELECT mt.id, mt.task_type, mt.status, mt.created_at, mt.updated_at, mt.description, mt.description_lang,
-                       ha.building, ha.floor, ha.asset_key,
+                       mt.media, extract(epoch FROM mt.created_at)::bigint AS created_ts,
+                       ha.building, ha.floor, ha.asset_key, d.names AS loc_names,
                        creator.display_name AS creator_name, doer.display_name AS worker_name
                 FROM maintenance_tasks mt
                 LEFT JOIN hotel_assets ha ON ha.id = mt.asset_id
+                LEFT JOIN asset_dictionary d ON d.hotel_id = ha.hotel_id AND d.term_key = ha.asset_key -- название объекта на языке отчёта
                 LEFT JOIN users creator ON creator.id = COALESCE(mt.creator_id, mt.user_id)
                 LEFT JOIN users doer ON doer.id = mt.worker_id
                 WHERE mt.hotel_id = ? AND (mt.created_at::date BETWEEN ? AND ?
@@ -34,10 +36,37 @@ if ($rows) {
 }
 foreach ($rows as &$r) {
     $r['id'] = (int)$r['id'];
-    $r['room'] = $r['building'] ? ($r['building'] . '-' . $r['floor'] . ' / ' . $r['asset_key']) : ($r['asset_key'] ?? null);
+    $place = ($r['loc_names'] !== null ? i18n_pick($r['loc_names'], $lang) : '') ?: $r['asset_key'];
+    $r['room'] = $r['building'] ? ($r['building'] . '-' . $r['floor'] . ' / ' . $place) : ($place ?? null);
     $r['assigned_workers'] = $assigned[$r['id']] ?? [];
     $r['completed_at'] = $r['status'] === 'done' ? $r['updated_at'] : null;
-    unset($r['building'], $r['floor'], $r['asset_key'], $r['updated_at'], $r['description_lang']);
+
+    // Фото/видео заявки делим на фото автора (после «Создал») и исполнителя (после «Выполнил»)
+    $media = json_decode((string)($r['media'] ?? '[]'), true);
+    $media = is_array($media) ? array_values(array_filter($media, function ($m) {
+        $u = is_string($m) ? $m : (is_array($m) ? ($m['url'] ?? '') : '');
+        return is_string($u) && $u !== '' && !str_starts_with($u, 'blob:');
+    })) : [];
+    $createdTs = (int)($r['created_ts'] ?? 0);
+    $hasMarks = false; // есть ли пометки «чьё фото» (заявки после обновления)
+    foreach ($media as $m) if (is_array($m) && isset($m['by'])) { $hasMarks = true; break; }
+    $r['media'] = $media;
+    $r['media_creator'] = $r['media_worker'] = [];
+    foreach ($media as $m) {
+        $u = is_string($m) ? $m : $m['url'];
+        if (is_array($m) && isset($m['by'])) {
+            $isCreator = $m['by'] === 'creator';
+        } elseif ($hasMarks) {
+            $isCreator = false; // фото автора помечены при создании, без пометки — исполнителя
+        } elseif (preg_match('/task_(\d{9,11})_[0-9a-z]+\./', $u, $mm) && $createdTs > 0) {
+            // Старые заявки без пометок: время загрузки в имени файла; фото автора грузятся до записи заявки
+            $isCreator = (int)$mm[1] <= $createdTs + 10;
+        } else {
+            $isCreator = false;
+        }
+        $r[$isCreator ? 'media_creator' : 'media_worker'][] = $m;
+    }
+    unset($r['building'], $r['floor'], $r['asset_key'], $r['loc_names'], $r['updated_at'], $r['description_lang'], $r['created_ts']);
 }
 unset($r);
 api_ok(['from' => $from, 'to' => $to, 'tasks' => $rows]);

@@ -39,7 +39,7 @@ export function StatusBadge({ status, labels }) {
 
 // Плашка пункта чек-листа: «Заменено» синяя
 export function CheckBadge({ status, labels }) {
-    const cls = { pending: 'grey', ok: 'done', defect: 'defect', fixed: 'fixed' }[status] || 'grey';
+    const cls = { pending: 'grey', ok: 'done', defect: 'defect', fixed: 'fixed', repaired: 'repaired' }[status] || 'grey';
     return <span className={'hd-st ' + cls}>{labels[status] || labels.pending}</span>;
 }
 

@@ -54,7 +54,7 @@ if ($action === 'count') {
 }
 
 if ($action === 'list') {
-    $meters = meter_tasks($db, $hid, $me['lang'] ?? 'en');
+    $meters = meter_tasks($db, $hid, api_lang($me));
     $rows = admin_fetch_all("SELECT l.id, l.task_id, l.worker_id, w.display_name AS worker_name, l.target_date::text AS target_date, l.closed_at, l.media, l.notes
                              FROM routine_log l
                              JOIN routine_tasks rt ON rt.id = l.task_id AND rt.requires_ocr AND rt.hotel_id = ?
@@ -112,10 +112,10 @@ if ($action === 'ocr') {
     $path = realpath(__DIR__ . '/../../' . ltrim($url, '/'));
     $uploads = realpath(__DIR__ . '/../../uploads');
     if (!$path || !$uploads || !str_starts_with($path, $uploads) || !is_file($path)) admin_fail('photo_missing');
-    $meters = meter_tasks($db, $hid, $me['lang'] ?? 'en');
+    $meters = meter_tasks($db, $hid, api_lang($me));
     $meter = $meters[(int)$row['task_id']] ?? null;
     if (!$meter) admin_fail('not_found');
-    admin_ok(['url' => $url] + meter_ocr($path, $meter));
+    admin_ok(['url' => $url] + meter_ocr($path, $meter, api_lang($me)));
 }
 
 if ($action === 'save') {
@@ -127,7 +127,7 @@ if ($action === 'save') {
                             WHERE l.id = ? AND rt.hotel_id = ? AND rt.requires_ocr AND l.ocr_raw = ? FOR UPDATE", [$id, $hid, PENDING]);
     if (!$row) { $db->rollBack(); admin_fail('already_done'); }
     $taskId = (int)$row['task_id'];
-    $meters = meter_tasks($db, $hid, $me['lang'] ?? 'en');
+    $meters = meter_tasks($db, $hid, api_lang($me));
     $unit = $meters[$taskId]['unit'] ?? '';
     $value = rtrim(rtrim(number_format($num, 3, '.', ''), '0'), '.');
     $gemini = $in['gemini'] ?? null;

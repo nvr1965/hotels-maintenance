@@ -2,6 +2,7 @@
 // Задачи работника: срочные, плановые (с чек-листом номера) и регламентные за сегодня.
 // Тексты — на языке интерфейса, написанное людьми переводится на лету (оригинал в *_orig).
 require_once __DIR__ . '/../core/api.php';
+require_once __DIR__ . '/../core/room_checks.php';
 $me = app_require();
 $hid = $me['hotel_id'];
 $lang = api_lang($me);
@@ -12,7 +13,7 @@ $routine = [];
 
 // 1. Шаблон чек-листа номера
 $checklistTemplate = [];
-foreach (db_all("SELECT id, names FROM room_checklist_dict WHERE hotel_id = ? ORDER BY sort_order, id", [$hid]) as $d) {
+foreach (db_all("SELECT id, names FROM room_checklist_dict WHERE hotel_id = ? AND NOT only_extra ORDER BY sort_order, id", [$hid]) as $d) {
     $checklistTemplate[] = ['id' => (int)$d['id'], 'text' => i18n_pick($d['names'], $lang), 'status' => 'pending'];
 }
 
@@ -96,14 +97,38 @@ foreach ($rout as $row) {
 
 // Сохранённый чек-лист каждой плановой задачи
 if ($planned) {
+    // Пункты, добавленные в справочник после создания обхода, и дополнительные объекты номера
+    // (джакузи, второй телевизор) дописываются в незакрытые задачи сразу
+    try { room_checks_sync($hid); } catch (Throwable $e) { error_log('hotels: room_checks sync: ' . $e->getMessage()); }
     $byTask = [];
-    $chk = db_all("SELECT trc.task_id, trc.check_id, d.names, trc.status
+    $seen = [];
+    $chk = db_all("SELECT trc.task_id, trc.check_id, d.names, trc.status, trc.comment, trc.comment_lang,
+                          trc.marked_by, mw.display_name AS marked_by_name
                    FROM task_room_checks trc
                    JOIN room_checklist_dict d ON d.id = trc.check_id
+                   LEFT JOIN users mw ON mw.id = trc.marked_by
                    WHERE trc.task_id IN (" . sql_int_list(array_column($planned, 'id')) . ")
                    ORDER BY d.sort_order, d.id");
     foreach ($chk as $c) {
-        $byTask[(int)$c['task_id']][] = ['id' => (int)$c['check_id'], 'text' => i18n_pick($c['names'], $lang), 'status' => $c['status']];
+        $tid = (int)$c['task_id'];
+        if (isset($seen[$tid][(int)$c['check_id']])) continue; // пункт записан дважды — показываем один раз
+        $seen[$tid][(int)$c['check_id']] = true;
+        // Комментарий: исходный (для правки) и на языке смотрящего, если перевод уже готов
+        // (переводит planned_marks.php сразу после сохранения — список не ждёт переводчика)
+        $cm = db_json($c['comment']);
+        $src = i18n_source($cm, $c['comment_lang']);
+        $orig = $src !== null ? trim((string)$cm[$src]) : '';
+        $mine = trim((string)($cm[$lang] ?? ''));
+        $marked = $c['marked_by'] !== null && $c['status'] !== 'pending';
+        $item = [
+            'id' => (int)$c['check_id'], 'text' => i18n_pick($c['names'], $lang), 'status' => $c['status'],
+            'comment' => $orig,
+            // Кто поставил отметку: видно другим исполнителям в этом номере
+            'by' => $marked ? (int)$c['marked_by'] : null,
+            'by_name' => $marked ? $c['marked_by_name'] : null,
+        ];
+        if ($orig !== '' && $mine !== '' && $mine !== $orig) $item['comment_tr'] = $mine;
+        $byTask[$tid][] = $item;
     }
     foreach ($planned as &$p) $p['checklist'] = $byTask[$p['id']] ?? $checklistTemplate;
     unset($p);

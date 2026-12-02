@@ -7,10 +7,13 @@
  * POST ?action=save      {id?, building, floor, asset_key, facility?: {key?, name?, icon?}}
  *                        facility — зона отеля (ресторан, бар, бассейн…): key из каталога или своё name;
  *                        название заводится в справочнике как зона, asset_key берётся оттуда
+ *                        extras?: [check_id] — дополнительные объекты номера (пункты чек-листа only_extra: джакузи, второй телевизор)
+ *                        hidden?: [check_id] — стандартные пункты, которых в номере нет (дверь душевой в номере для гостей с инвалидностью)
  * POST ?action=delete    {id, force?}
  * POST ?action=generate  {building, floor, from, to}   — номера с from по to, существующие пропускаются
  */
 require_once __DIR__ . '/../core/admin.php';
+require_once __DIR__ . '/../core/room_checks.php';
 $me = admin_require();
 $hid = $me['hotel_id'];
 
@@ -59,15 +62,36 @@ if ($action === 'list') {
             'is_facility' => $r['kind'] === 'facility' ? 1 : 0,
             'icon' => $r['kind'] === 'facility' ? ($r['icon'] ?: '📍') : null,
             'usage' => (int)($usage[$r['id']] ?? 0),
+            'extras' => [],
+            'hidden' => [],
         ];
     }
+    // Пункты чек-листа: дополнительные объекты и стандартные; что назначено каждому номеру и чего в нём нет
+    $extraItems = $stdItems = [];
+    foreach (admin_fetch_all("SELECT id, names, only_extra FROM room_checklist_dict WHERE hotel_id = ? ORDER BY sort_order, id", [$hid]) as $x) {
+        $row = ['id' => (int)$x['id'], 'name' => i18n_pick($x['names'], $lang) ?: '#' . $x['id']];
+        if ($x['only_extra']) $extraItems[] = $row; else $stdItems[] = $row;
+    }
+    $byAsset = $hiddenBy = [];
+    foreach (admin_fetch_all("SELECT x.asset_id, x.check_id FROM room_extra_checks x JOIN hotel_assets a ON a.id = x.asset_id WHERE a.hotel_id = ?", [$hid]) as $x) {
+        $byAsset[(int)$x['asset_id']][] = (int)$x['check_id'];
+    }
+    foreach (admin_fetch_all("SELECT h.asset_id, h.check_id FROM room_hidden_checks h JOIN hotel_assets a ON a.id = h.asset_id WHERE a.hotel_id = ?", [$hid]) as $x) {
+        $hiddenBy[(int)$x['asset_id']][] = (int)$x['check_id'];
+    }
+    foreach ($items as &$it) {
+        $it['extras'] = $byAsset[$it['id']] ?? [];
+        $it['hidden'] = $hiddenBy[$it['id']] ?? [];
+    }
+    unset($it);
     $terms = [];
     foreach (admin_fetch_all("SELECT term_key, names, kind, icon FROM asset_dictionary WHERE hotel_id = ?", [$hid]) as $t) {
         $terms[] = ['key' => $t['term_key'], 'name' => i18n_pick($t['names'], $lang) ?: $t['term_key'],
                     'is_facility' => $t['kind'] === 'facility' ? 1 : 0, 'icon' => $t['kind'] === 'facility' ? ($t['icon'] ?: '📍') : null];
     }
     usort($terms, fn($a, $b) => strnatcasecmp($a['name'], $b['name']));
-    admin_ok(['items' => $items, 'terms' => $terms, 'catalog' => facility_catalog($lang), 'icons' => FACILITY_ICONS]);
+    admin_ok(['items' => $items, 'terms' => $terms, 'catalog' => facility_catalog($lang), 'icons' => FACILITY_ICONS,
+              'extra_items' => $extraItems, 'std_items' => $stdItems]);
 }
 
 $in = admin_input();
@@ -108,10 +132,37 @@ if ($action === 'save') {
     if ($key === '') admin_fail('key_required');
     if (asset_exists($building, $floor, $key, $id)) admin_fail('asset_exists');
 
+    // Дополнительные объекты номера и стандартные пункты, которых в нём нет: список заменяется целиком (только у номеров).
+    // Незакрытые плановые задачи номера получают (или теряют) эти пункты сразу.
+    $saveExtras = function (int $assetId) use ($in, $key, $me, $hid) {
+        $changed = false;
+        foreach ([['extras', 'room_extra_checks', true], ['hidden', 'room_hidden_checks', false]] as [$field, $table, $extraFlag]) {
+            if (!array_key_exists($field, $in)) continue;
+            $want = preg_match('/^[0-9]+$/', $key) && is_array($in[$field])
+                ? array_values(array_unique(array_filter(array_map('intval', $in[$field])))) : [];
+            $had = array_map('intval', array_column(admin_fetch_all("SELECT check_id FROM $table WHERE asset_id = ?", [$assetId]), 'check_id'));
+            sort($had);
+            sort($want);
+            if ($had === $want) continue;
+            admin_exec("DELETE FROM $table WHERE asset_id = ?", [$assetId]);
+            foreach ($want as $cid) {
+                admin_exec("INSERT INTO $table (asset_id, check_id)
+                            SELECT ?, id FROM room_checklist_dict WHERE id = ? AND hotel_id = ? AND only_extra = ?
+                            ON CONFLICT DO NOTHING", [$assetId, $cid, $hid, $extraFlag]);
+            }
+            admin_audit($me, 'update', $table, $assetId, ['checks' => $had], ['checks' => $want]);
+            $changed = true;
+        }
+        if ($changed) {
+            try { room_checks_sync($hid); } catch (Throwable $e) { error_log('hotels: room_checks sync: ' . $e->getMessage()); }
+        }
+    };
+
     if ($id === 0) {
         $newId = (int)db_value("INSERT INTO hotel_assets (hotel_id, building, floor, asset_key) VALUES (?, ?, ?, ?) RETURNING id",
             [$hid, $building, $floor, $key]);
         admin_audit($me, 'insert', 'hotel_assets', $newId, null, asset_load($newId));
+        $saveExtras($newId);
         // Новое название зоны дописывается на остальные языки отеля уже после ответа
         if ($newTerm) api_ok_then(['id' => $newId], fn() => i18n_fill_hotel($hid, app_hotel_langs($me['hotel'])));
         admin_ok(['id' => $newId]);
@@ -120,6 +171,7 @@ if ($action === 'save') {
     if (!$before) admin_fail('not_found');
     admin_exec("UPDATE hotel_assets SET building = ?, floor = ?, asset_key = ? WHERE id = ? AND hotel_id = ?", [$building, $floor, $key, $id, $hid]);
     admin_audit($me, 'update', 'hotel_assets', $id, $before, asset_load($id));
+    $saveExtras($id);
     if ($newTerm) api_ok_then([], fn() => i18n_fill_hotel($hid, app_hotel_langs($me['hotel'])));
     admin_ok();
 }
@@ -131,6 +183,8 @@ if ($action === 'delete') {
     $usage = asset_usage($id);
     if ($usage > 0 && empty($in['force'])) admin_fail('in_use', ['usage' => $usage]);
     admin_exec("DELETE FROM hotel_assets WHERE id = ? AND hotel_id = ?", [$id, $hid]);
+    admin_exec("DELETE FROM room_extra_checks WHERE asset_id = ?", [$id]);
+    admin_exec("DELETE FROM room_hidden_checks WHERE asset_id = ?", [$id]);
     admin_audit($me, 'delete', 'hotel_assets', $id, $before, null);
     admin_ok();
 }

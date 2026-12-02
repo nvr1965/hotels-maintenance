@@ -186,7 +186,7 @@ export default function App() {
             }
         } catch (error) {
             console.error('Login error:', error);
-            setLoginError('Server connection error');
+            setLoginError(uiText('login', loginLang).conn_error);
         }
     };
 

@@ -30,12 +30,13 @@ export default function AdminPending({ lang, onCount }) {
     const patch = (id, upd) => setSt(prev => ({ ...prev, [id]: { ...(prev[id] || {}), ...upd } }));
 
     const load = async () => {
-        const d = await api(`${API}?action=list`);
+        const d = await api(`${API}?action=list&lang=${lang}`);
         if (!d.success) { setRows([]); setMsg({ ok: false, text: errText(t, d) }); return; }
         setRows(d.rows);
         onCount?.(d.rows.length);
     };
-    useEffect(() => { load(); return () => Object.values(timers.current).forEach(clearInterval); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    useEffect(() => { load(); }, [lang]); // eslint-disable-line react-hooks/exhaustive-deps
+    useEffect(() => () => Object.values(timers.current).forEach(clearInterval), []);
 
     const enqueue = (fn) => { const p = queue.current.then(fn, fn); queue.current = p.catch(() => {}); return p; };
 
@@ -47,7 +48,7 @@ export default function AdminPending({ lang, onCount }) {
         return enqueue(async () => {
             if (stopRef.current) { patch(row.id, { status: 'idle' }); return; }
             patch(row.id, { status: 'ocr' });
-            const d = await api(`${API}?action=ocr`, { id: row.id, url });
+            const d = await api(`${API}?action=ocr&lang=${lang}`, { id: row.id, url });
             if (!d.success) { patch(row.id, { status: 'idle', aiFail: errText(t, d) }); return; }
             if (d.value !== null && d.value !== undefined && d.value !== '') {
                 setSt(prev => {
@@ -77,7 +78,7 @@ export default function AdminPending({ lang, onCount }) {
                 if (stopRef.current) { patch(row.id, { status: 'idle', waitLeft: null }); return; }
                 // повтор ставим в начало: очередь сейчас занята этим же фото
                 patch(row.id, { status: 'ocr', waitLeft: null });
-                const again = await api(`${API}?action=ocr`, { id: row.id, url });
+                const again = await api(`${API}?action=ocr&lang=${lang}`, { id: row.id, url });
                 if (again.success && again.value !== null && again.value !== undefined && again.value !== '') {
                     setSt(prev => ({ ...prev, [row.id]: { ...(prev[row.id] || {}), status: 'idle', ai: String(again.value), aiFail: null, value: prev[row.id]?.value || String(again.value) } }));
                 } else {
@@ -107,7 +108,7 @@ export default function AdminPending({ lang, onCount }) {
         const value = st[row.id]?.value;
         if (toNum(value) === null) { setMsg({ ok: false, text: t.err_not_number }); return false; }
         patch(row.id, { saving: true });
-        const d = await api(`${API}?action=save`, { id: row.id, value, gemini: st[row.id]?.ai ?? null });
+        const d = await api(`${API}?action=save&lang=${lang}`, { id: row.id, value, gemini: st[row.id]?.ai ?? null });
         patch(row.id, { saving: false });
         if (!d.success) { setMsg({ ok: false, text: `${row.meter}: ${errText(t, d)}` }); if (d.message === 'already_done') drop(row.id); return false; }
         drop(row.id);
@@ -130,7 +131,7 @@ export default function AdminPending({ lang, onCount }) {
 
     const skip = async (row) => {
         if (!window.confirm(t.pend_skip_confirm)) return;
-        const d = await api(`${API}?action=skip`, { id: row.id });
+        const d = await api(`${API}?action=skip&lang=${lang}`, { id: row.id });
         if (!d.success && d.message !== 'already_done') { setMsg({ ok: false, text: errText(t, d) }); return; }
         drop(row.id);
     };

@@ -15,21 +15,25 @@ if ($asset_id === 0) api_fail('asset_id_required');
 
 $description = trim((string)($_POST['description'] ?? ''));
 $mediaList = json_decode((string)($_POST['mediaList'] ?? '[]'), true);
+$descMap = [$lang => $description];
 if ($description === '') {
     if (empty($mediaList)) api_fail('description_required');
-    $description = ui_t('media_only_task', $lang);
+    // Подпись «заявка с фото, без текста» — сразу на всех языках отеля, переводить нечего
+    $descMap = [];
+    foreach (array_unique(array_merge([$lang], app_hotel_langs($me['hotel']))) as $l) $descMap[$l] = ui_t('media_only_task', $l);
 }
 
 // Файлы приходят строками или объектами от CameraBlock
 $media = [];
 foreach (is_array($mediaList) ? $mediaList : [] as $item) {
-    if (is_string($item)) $media[] = ['type' => 'photo', 'url' => $item];
-    elseif (is_array($item) && isset($item['url'])) $media[] = ['type' => $item['type'] ?? 'photo', 'url' => (string)$item['url']];
+    // by = creator: фото автора заявки, в отчёте показываются после «Создал» (фото исполнителя — после «Выполнил»)
+    if (is_string($item)) $media[] = ['type' => 'photo', 'url' => $item, 'by' => 'creator'];
+    elseif (is_array($item) && isset($item['url'])) $media[] = ['type' => $item['type'] ?? 'photo', 'url' => (string)$item['url'], 'by' => 'creator'];
 }
 
 $taskId = (int)db_value("INSERT INTO maintenance_tasks (hotel_id, task_type, asset_id, user_id, description, description_lang, status, media)
                          VALUES (?, 'current', ?, ?, ?, ?, 'pending', ?) RETURNING id",
-    [$hid, $asset_id, $me['id'], [$lang => $description], $lang, json_encode($media, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)]);
+    [$hid, $asset_id, $me['id'], $descMap, $lang, json_encode($media, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)]);
 
 api_client_op_done($opId, $me, ['id' => $taskId]);
 

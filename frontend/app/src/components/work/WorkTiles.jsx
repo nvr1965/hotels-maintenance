@@ -7,7 +7,8 @@ const mediaSrc = (url) => (url.startsWith('/') || url.startsWith('blob:') || url
 const normMedia = (item) => {
     const url = typeof item === 'string' ? item : (item?.url || '');
     const isVideo = (typeof item === 'object' && item?.type === 'video') || /\.(mp4|mov|avi|webm)$/i.test(url);
-    return { url: mediaSrc(url), isVideo, queued: typeof item === 'object' && !!item?.localId };
+    const comment = (typeof item === 'object' && typeof item?.comment === 'string') ? item.comment.trim() : '';
+    return { url: mediaSrc(url), isVideo, queued: typeof item === 'object' && !!item?.localId, comment };
 };
 const hasPhoto = (media) => (media || []).some(m => !normMedia(m).isVideo);
 
@@ -66,7 +67,7 @@ export function PhotoViewer({ items, index, caption, t, onClose }) {
                     <button type="button" className="wk-v-nav next" aria-label="›" onClick={() => setI((i + 1) % n)}>›</button>
                 </>}
             </div>
-            <div className="wk-v-cap">{caption}</div>
+            <div className="wk-v-cap">{caption}{cur.comment && <div className="wk-v-cmt">{cur.comment}</div>}</div>
         </div>
     );
 }
@@ -86,6 +87,30 @@ function Photos({ items, caption, ctx, canDelete, onDelete, small }) {
                         {canDelete && canDelete(i) && (
                             <button type="button" className="del" aria-label="×" onClick={(e) => { e.stopPropagation(); onDelete(i); }}>×</button>
                         )}
+                    </div>
+                );
+            })}
+        </div>
+    );
+}
+
+// ---------- фото с комментарием к каждому (плановые) ----------
+function PhotoComments({ items, caption, ctx, onDelete, onComment }) {
+    if (!items || items.length === 0) return null;
+    return (
+        <div className="wk-phc-list" onClick={stop}>
+            {items.map((item, i) => {
+                const m = normMedia(item);
+                const val = (typeof item === 'object' && typeof item?.comment === 'string') ? item.comment : '';
+                return (
+                    <div key={i} className="wk-phc">
+                        <div className="wk-ph" role="button" tabIndex={0} onClick={() => ctx.openViewer(items, i, caption)}>
+                            {m.isVideo ? <><video src={m.url} muted playsInline preload="metadata" /><span className="play">▶</span></> : <img src={m.url} alt="" loading="lazy" />}
+                            {m.queued && <span className="q" title={ctx.t.waiting}>⏳</span>}
+                            <button type="button" className="del" aria-label="×" onClick={(e) => { e.stopPropagation(); onDelete(i); }}>×</button>
+                        </div>
+                        <textarea value={val} placeholder={ctx.t.phCmt} aria-label={ctx.t.phCmt}
+                            onChange={e => onComment(i, e.target.value)} />
                     </div>
                 );
             })}
@@ -272,11 +297,49 @@ export function RoutineList({ ctx, list, todayStr }) {
 }
 
 // ---------- ПЛАНОВЫЕ ----------
+const ICONS = { ok: '✓', defect: '!', fixed: '⇄', repaired: '🔧' };
 const chkStatus = (item) => item.status || (item.done ? 'ok' : 'pending');
 
 export function PlannedList({ ctx, list, top }) {
     const [openId, setOpenId] = useState(null);
+    const [ask, setAsk] = useState(null);         // номер, который спрашиваем «убрать?»
+    const [removing, setRemoving] = useState(null);
+    const [askDup, setAskDup] = useState(false);
+    const [dupBusy, setDupBusy] = useState(false);
+    // Массовое удаление (руководитель): режим выбора номеров
+    const [selMode, setSelMode] = useState(false);
+    const [sel, setSel] = useState(() => new Set());
+    const [askMany, setAskMany] = useState(false);
+    const [manyBusy, setManyBusy] = useState(false);
+    const toggleSel = (id) => setSel(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+    const exitSel = () => { setSelMode(false); setSel(new Set()); };
+    const doRemoveMany = async () => {
+        setAskMany(false);
+        setManyBusy(true);
+        const ok = await ctx.onRemoveMany([...sel]);
+        setManyBusy(false);
+        if (ok) exitSel();
+    };
     const t = ctx.t;
+    // Один и тот же номер (здание + номер) в списке несколько раз
+    const roomKey = (task) => `${task.building || ''}|${task.room_name || ''}`;
+    const counts = {};
+    list.forEach(task => { const k = roomKey(task); counts[k] = (counts[k] || 0) + 1; });
+    const extra = Object.values(counts).reduce((a, n) => a + (n > 1 ? n - 1 : 0), 0);
+    const doRemoveDup = async () => {
+        setAskDup(false);
+        setDupBusy(true);
+        await ctx.onRemoveDuplicates();
+        setDupBusy(false);
+    };
+    const doRemove = async () => {
+        const task = ask;
+        setAsk(null);
+        setRemoving(task.id);
+        const ok = await ctx.onRemovePlanned(task);
+        setRemoving(null);
+        if (ok) setOpenId(null);
+    };
     return (
         <>
             {list.length > 0 && (
@@ -286,6 +349,26 @@ export function PlannedList({ ctx, list, top }) {
             )}
             <div className="wk-list grid">
                 {top}
+                {ctx.onRemoveMany && list.length > 0 && !selMode && (
+                    <button type="button" className="wk-rm wk-dupall" onClick={() => { setOpenId(null); setSelMode(true); }}>{t.selBtn}</button>
+                )}
+                {selMode && (
+                    <div className="wk-selbar">
+                        <div className="wk-sub">{t.selHint}</div>
+                        <div className="row">
+                            <button type="button" onClick={() => setSel(sel.size === list.length ? new Set() : new Set(list.map(x => x.id)))}>
+                                {sel.size === list.length ? t.selNone : t.selAll} (<bdi>{list.length}</bdi>)</button>
+                            <button type="button" onClick={exitSel}>{t.cancel}</button>
+                        </div>
+                        <button type="button" className="del" disabled={!sel.size || manyBusy} onClick={() => setAskMany(true)}>
+                            {manyBusy ? t.rmBusy : t.selDel} (<bdi>{sel.size}</bdi>)</button>
+                    </div>
+                )}
+                {ctx.onRemoveDuplicates && extra > 0 && !selMode && (
+                    <button type="button" className="wk-rm wk-dupall" disabled={dupBusy} onClick={() => setAskDup(true)}>
+                        {dupBusy ? t.rmBusy : t.dupBtn} (<bdi>{extra}</bdi>)
+                    </button>
+                )}
                 {list.length === 0 && <div className="wk-none">{t.none}</div>}
                 {list.map(task => {
                     const st = ctx.taskState[task.id] || { notes: '', media: [], checklist: [] };
@@ -296,45 +379,101 @@ export function PlannedList({ ctx, list, top }) {
                     const open = openId === task.id;
                     const sub = [task.building ? `${t.bld} ${task.building}` : '', task.floor ? `${task.floor} ${t.fl}` : ''].filter(Boolean).join(' · ');
                     return (
-                        <div key={task.id} className={'wk-tile room' + (def ? ' def' : '') + (open ? ' open' : '')} onClick={() => !open && setOpenId(task.id)}>
+                        <div key={task.id} className={'wk-tile room' + (def ? ' def' : '') + (open ? ' open' : '') + (selMode ? ' selmode' : '') + (sel.has(task.id) ? ' picked' : '')}
+                            onClick={() => selMode ? toggleSel(task.id) : !open && setOpenId(task.id)}>
                             <div className="wk-row" onClick={() => open && setOpenId(null)} style={{ alignItems: 'flex-start', cursor: open ? 'pointer' : undefined }}>
                                 <div className="txt">
                                     <div className="wk-place">{t.room} {task.room_name}</div>
                                     {sub && <div className="wk-sub">{sub}</div>}
+                                    {counts[roomKey(task)] > 1 && <div className="wk-dup">{t.dupTag}</div>}
                                 </div>
-                                <span className={'wk-chip' + (chk.length && marked === chk.length ? ' full' : def ? ' def' : '')}><bdi>{marked} / {chk.length}</bdi></span>
+                                {selMode
+                                    ? <span className={'wk-pick' + (sel.has(task.id) ? ' on' : '')}>{sel.has(task.id) ? '✓' : ''}</span>
+                                    : <span className={'wk-chip' + (chk.length && marked === chk.length ? ' full' : def ? ' def' : '')}><bdi>{marked} / {chk.length}</bdi></span>}
                             </div>
-                            {open && (
+                            {open && !selMode && (
                                 <div className="wk-more" onClick={stop}>
                                     {left > 0 && <button type="button" className="wk-allok" onClick={() => ctx.onAllOk(task.id)}>{t.allok}</button>}
-                                    <div className="wk-chk">
+                                    <div className="wk-legend">
+                                        {['ok', 'defect', 'fixed', 'repaired'].map(k => <span key={k}><b className={k}>{ICONS[k]}</b>{t['opt_' + k]}</span>)}
+                                    </div>
+                                    <div className="wk-rows">
                                         {chk.map(item => {
                                             const s = chkStatus(item);
                                             return (
-                                                <div key={item.id} className={'wk-ci' + (s !== 'pending' ? ' s-' + s : '')}>
-                                                    <div className="wk-ci-name">{item.text}</div>
-                                                    <div className="wk-ci-btns">
-                                                        {['ok', 'defect', 'fixed'].map(k => (
-                                                            <button key={k} type="button" className={k + (s === k ? ' on' : '')} aria-pressed={s === k}
-                                                                onClick={() => ctx.onChecklist(task.id, item.id, s === k ? 'pending' : k)}>{t['opt_' + k]}</button>
+                                                <div key={item.id} className={'wk-r1' + (s !== 'pending' ? ' s-' + s : '')}>
+                                                    <div className="ln">
+                                                        <span className="nm">{item.text}
+                                                            {s !== 'pending' && item.by_name && item.by !== ctx.meId && <small className="wk-ci-by">{item.by_name}</small>}
+                                                        </span>
+                                                        {['ok', 'defect', 'fixed', 'repaired'].map(k => (
+                                                            <button key={k} type="button" className={'ic ' + k + (s === k ? ' on' : '')} aria-pressed={s === k}
+                                                                aria-label={t['opt_' + k]} title={t['opt_' + k]}
+                                                                onClick={() => ctx.onChecklist(task.id, item.id, s === k ? 'pending' : k)}>{ICONS[k]}</button>
                                                         ))}
                                                     </div>
+                                                    {s === 'repaired'
+                                                        ? <RepairComment key={item.id + ':' + (item.comment || '')} t={t} item={item}
+                                                            onSave={(v) => ctx.onChecklistComment(task.id, item.id, v)} />
+                                                        : item.comment ? <div className="cm">{item.comment_tr || item.comment}</div> : null}
                                                 </div>
                                             );
                                         })}
                                     </div>
-                                    <Photos items={st.media || []} caption={`${t.room} ${task.room_name}`} ctx={ctx}
-                                        canDelete={() => true} onDelete={(i) => ctx.onDeleteMedia(task.id, i)} />
+                                    <PhotoComments items={st.media || []} caption={`${t.room} ${task.room_name}`} ctx={ctx}
+                                        onDelete={(i) => ctx.onDeleteMedia(task.id, i)}
+                                        onComment={(i, v) => ctx.onMediaComment(task.id, i, v)} />
                                     <Extra ctx={ctx} stateKey={task.id} notes={st.notes} mediaCount={(st.media || []).length} />
                                     <button type="button" className="wk-done lg" disabled={ctx.closing || left > 0}
                                         onClick={() => ctx.onClose(task.id, 'planned')}>{t.roomDone}</button>
                                     {left > 0 && <div className="wk-left">{t.left}: {left}</div>}
+                                    {ctx.onRemovePlanned && (
+                                        <button type="button" className="wk-rm" disabled={removing === task.id}
+                                            onClick={() => setAsk(task)}>{removing === task.id ? t.rmBusy : t.rmRoom}</button>
+                                    )}
                                 </div>
                             )}
                         </div>
                     );
                 })}
             </div>
+            {ask && <RemoveRoomConfirm t={t} text={t.rmQ.replace('{room}', ask.room_name)} onCancel={() => setAsk(null)} onConfirm={doRemove} />}
+            {askMany && <RemoveRoomConfirm t={t} yes={t.selDel} text={t.selQ.replace('{n}', sel.size)} onCancel={() => setAskMany(false)} onConfirm={doRemoveMany} />}
+            {askDup && <RemoveRoomConfirm t={t} text={t.dupQ.replace('{n}', extra)} onCancel={() => setAskDup(false)} onConfirm={doRemoveDup} />}
         </>
+    );
+}
+
+// Окно «Убрать номер … из плановой проверки?»: убирается только после «Убрать»;
+// «Отмена», нажатие на фон или Esc — ничего не меняется
+// Комментарий к пункту «Отремонтировано»: что сделали. Сохраняется, когда поле теряет фокус.
+// В поле — исходный текст; если комментарий написан на другом языке, под полем перевод.
+function RepairComment({ t, item, onSave }) {
+    const [v, setV] = useState(item.comment || '');
+    const save = () => { if (v.trim() !== String(item.comment || '').trim()) onSave(v.trim()); };
+    return (
+        <div className="wk-rcm">
+            <textarea rows={1} value={v} placeholder={t.repairCmt} onChange={e => setV(e.target.value)} onBlur={save} />
+            {item.comment_tr && v.trim() === String(item.comment || '').trim() && <div className="cm">{item.comment_tr}</div>}
+        </div>
+    );
+}
+
+export function RemoveRoomConfirm({ t, text, yes, onCancel, onConfirm }) {
+    useEffect(() => {
+        const onKey = (e) => { if (e.key === 'Escape') onCancel(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [onCancel]);
+    return (
+        <div className="wk-ask" onClick={onCancel}>
+            <div className="wk-ask-box" role="dialog" aria-modal="true" onClick={stop}>
+                <div className="wk-ask-q">{text}</div>
+                <div className="wk-ask-btns">
+                    <button type="button" autoFocus className="no" onClick={onCancel}>{t.cancel}</button>
+                    <button type="button" className="yes" onClick={onConfirm}>{yes || t.rmYes}</button>
+                </div>
+            </div>
+        </div>
     );
 }

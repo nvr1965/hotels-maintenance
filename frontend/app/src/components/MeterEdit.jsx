@@ -29,7 +29,7 @@ export default function MeterEdit({ lang = 'en' }) {
 
     const load = useCallback(async () => {
         try {
-            const res = await fetch(`${API}?action=list&from=${from}&to=${to}`);
+            const res = await fetch(`${API}?action=list&from=${from}&to=${to}&lang=${lang}`);
             const d = await res.json();
             if (d.success) {
                 setData(d);
@@ -38,14 +38,14 @@ export default function MeterEdit({ lang = 'en' }) {
         } catch {
             setMessage({ ok: false, text: m_.no_net });
         }
-    }, [from, to]);
+    }, [from, to, lang]); // eslint-disable-line react-hooks/exhaustive-deps
     useEffect(() => { load(); }, [load]);
 
     const post = async (body, okText) => {
         setBusy(true);
         setMessage(null);
         try {
-            const res = await fetch(`${API}?action=${body.action}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            const res = await fetch(`${API}?action=${body.action}&lang=${lang}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
             const d = await res.json();
             if (d.success) {
                 setMessage({ ok: true, text: okText });
